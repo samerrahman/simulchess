@@ -1,24 +1,43 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { 
-  Palette, 
   Volume2, 
   VolumeX, 
   Sliders, 
-  Check, 
   ArrowLeft,
   Zap,
   RotateCcw
 } from 'lucide-react';
-import { useTheme } from './useTheme';
+import { sounds } from './soundEffects';
 
 export default function SettingsPage({ onNavigateToPlay }) {
-  const { 
-    setThemeId, 
-    soundEnabled, 
-    setSoundEnabled,
-    animationSpeed,
-    setAnimationSpeed
-  } = useTheme();
+  const [soundEnabled, setSoundEnabled] = useState(() => {
+    const saved = localStorage.getItem('simulchess_sound');
+    return saved !== null ? saved === 'true' : true;
+  });
+
+  const [animationSpeed, setAnimationSpeed] = useState(() => {
+    return localStorage.getItem('simulchess_anim_speed') || 'normal';
+  });
+
+  const handleToggleSound = () => {
+    const next = !soundEnabled;
+    setSoundEnabled(next);
+    localStorage.setItem('simulchess_sound', String(next));
+    sounds.setMuted(!next);
+  };
+
+  const handleSetSpeed = (speed) => {
+    setAnimationSpeed(speed);
+    localStorage.setItem('simulchess_anim_speed', speed);
+  };
+
+  const handleResetDefaults = () => {
+    setSoundEnabled(true);
+    localStorage.setItem('simulchess_sound', 'true');
+    sounds.setMuted(false);
+    setAnimationSpeed('normal');
+    localStorage.setItem('simulchess_anim_speed', 'normal');
+  };
 
   return (
     <div className="page-container settings-page">
@@ -35,27 +54,8 @@ export default function SettingsPage({ onNavigateToPlay }) {
             <Sliders size={26} className="text-accent" />
             <div>
               <h1 className="settings-title">Preferences</h1>
-              <p className="settings-subtitle">Theme, audio, and gameplay preferences.</p>
+              <p className="settings-subtitle">Audio and gameplay preferences.</p>
             </div>
-          </div>
-        </div>
-
-        {/* Visual Theme Section */}
-        <div className="settings-section">
-          <div className="section-header-row">
-            <Palette size={20} className="text-amber" />
-            <h2 className="section-heading">Theme</h2>
-          </div>
-
-          <div className="settings-option-card">
-            <div className="option-info">
-              <span className="option-title">Midnight Slate</span>
-              <span className="option-sub">Tournament standard slate chessboard with high-contrast tournament pieces.</span>
-            </div>
-            <span className="theme-active-tag">
-              <Check size={12} />
-              <span>Active</span>
-            </span>
           </div>
         </div>
 
@@ -73,7 +73,7 @@ export default function SettingsPage({ onNavigateToPlay }) {
             </div>
             <button 
               className={`btn btn-sm ${soundEnabled ? 'btn-primary' : 'btn-secondary'}`}
-              onClick={() => setSoundEnabled(!soundEnabled)}
+              onClick={handleToggleSound}
             >
               {soundEnabled ? (
                 <>
@@ -106,19 +106,19 @@ export default function SettingsPage({ onNavigateToPlay }) {
             <div className="anim-toggle-group">
               <button 
                 className={`btn btn-xs ${animationSpeed === 'normal' ? 'btn-primary' : 'btn-secondary'}`}
-                onClick={() => setAnimationSpeed('normal')}
+                onClick={() => handleSetSpeed('normal')}
               >
                 Smooth Glide
               </button>
               <button 
                 className={`btn btn-xs ${animationSpeed === 'fast' ? 'btn-primary' : 'btn-secondary'}`}
-                onClick={() => setAnimationSpeed('fast')}
+                onClick={() => handleSetSpeed('fast')}
               >
                 Fast
               </button>
               <button 
                 className={`btn btn-xs ${animationSpeed === 'instant' ? 'btn-primary' : 'btn-secondary'}`}
-                onClick={() => setAnimationSpeed('instant')}
+                onClick={() => handleSetSpeed('instant')}
               >
                 Instant
               </button>
@@ -130,11 +130,7 @@ export default function SettingsPage({ onNavigateToPlay }) {
         <div className="settings-footer-row">
           <button 
             className="btn btn-secondary btn-sm"
-            onClick={() => {
-              setThemeId('midnight');
-              setSoundEnabled(true);
-              setAnimationSpeed('normal');
-            }}
+            onClick={handleResetDefaults}
           >
             <RotateCcw size={14} />
             <span>Reset to Defaults</span>

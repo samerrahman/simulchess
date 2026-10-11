@@ -970,7 +970,7 @@ export default function App() {
           <button 
             className="btn-icon nav-help-btn"
             onClick={() => setNavTab('settings')}
-            title="Settings & Board Themes"
+            title="Settings & Preferences"
           >
             <Sliders size={18} />
           </button>

@@ -2,7 +2,8 @@
 class SoundSynthesizer {
   constructor() {
     this.ctx = null;
-    this.muted = false;
+    const saved = typeof window !== 'undefined' ? localStorage.getItem('simulchess_sound') : null;
+    this.muted = saved === 'false';
   }
 
   getAudioContext() {

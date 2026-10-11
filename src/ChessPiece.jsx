@@ -8,7 +8,7 @@ export function ChessPiece({ type, color, className = '', style = {} }) {
   const isWhite = color === 'w' || color === 'W' || color === 'white';
   const pieceType = (type || '').toLowerCase();
 
-  // Theme-aware piece styling
+  // Standard piece styling
   const fillPrimary = isWhite ? 'var(--piece-w-fill, #ffffff)' : 'var(--piece-b-fill, #262421)';
   const strokePrimary = isWhite ? 'var(--piece-w-stroke, #1b1b1b)' : 'var(--piece-b-stroke, #1b1b1b)';
   const detailStroke = isWhite ? 'var(--piece-w-detail, #1b1b1b)' : 'var(--piece-b-detail, #ffffff)';
