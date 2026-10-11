@@ -20,7 +20,8 @@ import {
   Zap,
   Flame,
   Radio,
-  BookOpen
+  BookOpen,
+  Lock
 } from 'lucide-react';
 import GameArena from './GameArena';
 import HowToPlayModal from './HowToPlayModal';
@@ -628,16 +629,6 @@ export default function App() {
     executeFindPublic(null, variant);
   }, [hasChosenName, executeFindPublic]);
 
-  // Public match button clicked
-  function handleFindPublic(variant = selectedVariant) {
-    if (!hasChosenName) {
-      setPendingAction({ type: 'find_match', variant });
-      setAuthModalMode('choose_name');
-      setShowAuthModal(true);
-      return;
-    }
-    executeFindPublic(null, variant);
-  }
 
   // Create private room button clicked
   function handleCreatePrivate(variant = selectedVariant) {
@@ -1051,32 +1042,16 @@ export default function App() {
                   <button 
                     type="button"
                     className="lichess-sidebar-btn"
-                    onClick={() => setShowCreateModal(true)}
-                  >
-                    <div className="lichess-btn-icon-wrap">
-                      <Users size={22} />
-                    </div>
-                    <span className="lichess-btn-label">Create a game</span>
-                  </button>
-
-                  <button 
-                    type="button"
-                    className="lichess-sidebar-btn"
                     onClick={() => {
-                      if (!hasChosenName) {
-                        setAuthModalMode('choose_name');
-                        setShowAuthModal(true);
-                      } else {
-                        setShowFriendsModal(true);
-                      }
+                      setCreateModalVariant(selectedVariant || 'standard');
+                      setShowCreateModal(true);
                     }}
                   >
                     <div className="lichess-btn-icon-wrap">
-                      <User size={22} />
+                      <Lock size={22} />
                     </div>
-                    <span className="lichess-btn-label">Challenge a friend</span>
+                    <span className="lichess-btn-label">Create a private game</span>
                   </button>
-
                 </div>
 
 
@@ -1457,12 +1432,12 @@ export default function App() {
         onChooseUnregisteredName={handleChooseUnregisteredName}
       />
 
-      {/* Create Game Modal */}
+      {/* Create Private Game Modal */}
       {showCreateModal && (
         <div className="modal-backdrop">
           <div className="modal-content lichess-create-modal">
             <div className="modal-header">
-              <h3 style={{ margin: 0, fontWeight: 700 }}>Create a game</h3>
+              <h3 style={{ margin: 0, fontWeight: 700 }}>Create a private game</h3>
               <button 
                 type="button"
                 className="modal-close-btn" 
@@ -1500,29 +1475,21 @@ export default function App() {
                   className="btn btn-primary btn-full"
                   onClick={() => {
                     setShowCreateModal(false);
-                    handleFindPublic(createModalVariant);
-                  }}
-                >
-                  <Play size={16} />
-                  <span>Public Matchmaking (Rated)</span>
-                </button>
-
-                <button 
-                  type="button"
-                  className="btn btn-secondary btn-full"
-                  onClick={() => {
-                    setShowCreateModal(false);
                     handleCreatePrivate(createModalVariant);
                   }}
                 >
-                  <Users size={16} />
-                  <span>Create Private Room (Invite Friend)</span>
+                  <Lock size={16} />
+                  <span>Create Private Room</span>
                 </button>
-                </div>
               </div>
+
+              <p style={{ fontSize: '0.82rem', color: '#8c8881', margin: '0.85rem 0 0', textAlign: 'center' }}>
+                Generates a room code & invite link to share with a friend.
+              </p>
             </div>
           </div>
-        )}
+        </div>
+      )}
 
       {/* Incoming Match Challenge Popup */}
       {incomingChallenge && (
