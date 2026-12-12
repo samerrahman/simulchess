@@ -106,6 +106,26 @@ export function createInitialGameState(variant = 'standard') {
   };
 }
 
+export function getEnPassantSquareForColor(enPassantTarget, color, board) {
+  if (!enPassantTarget || (color !== 'w' && color !== 'b')) return null;
+  const sq = typeof enPassantTarget === 'string'
+    ? enPassantTarget
+    : (enPassantTarget[color] || null);
+  if (!sq || !board || board[sq]) return null;
+
+  const [f, r] = sqToFileRank(sq);
+  if (f < 0 || r < 0) return null;
+
+  const pawnDirection = color === 'w' ? 1 : -1;
+  const enemyColor = color === 'w' ? 'b' : 'w';
+  const enemyPawnSq = toSq(f, r - pawnDirection);
+  const enemyPawn = enemyPawnSq ? board[enemyPawnSq] : null;
+  if (!enemyPawn || enemyPawn.color !== enemyColor || enemyPawn.type !== 'p') {
+    return null;
+  }
+  return sq;
+}
+
 export function getLegalMoves(board, color, castlingRights = null, enPassantTarget = null, variant = 'standard') {
   if (!board || !color) return [];
 
@@ -119,6 +139,7 @@ export function getLegalMoves(board, color, castlingRights = null, enPassantTarg
   const pawnDirection = color === 'w' ? 1 : -1;
   const startPawnRank = color === 'w' ? varConfig.pawnStartWhite : varConfig.pawnStartBlack;
   const promoRank = color === 'w' ? varConfig.promoRankWhite : varConfig.promoRankBlack;
+  const epTargetSq = getEnPassantSquareForColor(enPassantTarget, friendlyColor, board);
 
   const getSq = (fIdx, rIdx) => toSq(fIdx, rIdx, maxFiles, maxRanks);
 
@@ -165,7 +186,7 @@ export function getLegalMoves(board, color, castlingRights = null, enPassantTarg
           if (!capSq) continue;
 
           const targetPiece = board[capSq];
-          const isEnPassant = enPassantTarget && capSq === enPassantTarget;
+          const isEnPassant = Boolean(epTargetSq && capSq === epTargetSq);
 
           if ((targetPiece && targetPiece.color === enemyColor) || isEnPassant) {
             if (r + pawnDirection === promoRank) {
@@ -450,6 +471,9 @@ export function resolveTurn(board, m1, m2, currentCastlingRights = null, current
     if (sq === 'a8') { rights.b.q = false; }
   }
 
+  const whiteEpTarget = getEnPassantSquareForColor(currentEnPassantTarget, 'w', board);
+  const blackEpTarget = getEnPassantSquareForColor(currentEnPassantTarget, 'b', board);
+
   // Detect collisions
   const isSquareCollision = whiteTo && blackTo && whiteTo === blackTo;
   const isSwapPass = whiteTo && blackTo && whiteTo === blackFrom && blackTo === whiteFrom;
@@ -550,8 +574,10 @@ export function resolveTurn(board, m1, m2, currentCastlingRights = null, current
     // White lands or holds
     if (whitePieceObj && whiteTo) {
       if (whiteIsDefend) {
-        // Opponent did not attack defended square -> turn resolves to nothing happening
-        newBoard[whiteFrom] = board[whiteFrom];
+        // Opponent did not attack defended square -> turn resolves to nothing happening unless captured on origin
+        if (blackIsDefend || blackTo !== whiteFrom) {
+          newBoard[whiteFrom] = board[whiteFrom];
+        }
         events.push({
           type: 'defend_hold',
           color: 'w',
@@ -574,7 +600,7 @@ export function resolveTurn(board, m1, m2, currentCastlingRights = null, current
         }
 
         // En passant for White
-        if (whitePieceObj.type === 'p' && whiteTo === currentEnPassantTarget && !board[whiteTo]) {
+        if (whitePieceObj.type === 'p' && whiteEpTarget && whiteTo === whiteEpTarget && !board[whiteTo]) {
           const epSq = toSq(sqToFileRank(whiteTo)[0], sqToFileRank(whiteTo)[1] - 1);
           if (epSq && newBoard[epSq] && newBoard[epSq].color === 'b') {
             capturedPieces.b.push(newBoard[epSq]);
@@ -597,8 +623,10 @@ export function resolveTurn(board, m1, m2, currentCastlingRights = null, current
     // Black lands or holds
     if (blackPieceObj && blackTo) {
       if (blackIsDefend) {
-        // Opponent did not attack defended square -> turn resolves to nothing happening
-        newBoard[blackFrom] = board[blackFrom];
+        // Opponent did not attack defended square -> turn resolves to nothing happening unless captured on origin
+        if (whiteIsDefend || whiteTo !== blackFrom) {
+          newBoard[blackFrom] = board[blackFrom];
+        }
         events.push({
           type: 'defend_hold',
           color: 'b',
@@ -621,7 +649,7 @@ export function resolveTurn(board, m1, m2, currentCastlingRights = null, current
         }
 
         // En passant for Black
-        if (blackPieceObj.type === 'p' && blackTo === currentEnPassantTarget && !board[blackTo]) {
+        if (blackPieceObj.type === 'p' && blackEpTarget && blackTo === blackEpTarget && !board[blackTo]) {
           const epSq = toSq(sqToFileRank(blackTo)[0], sqToFileRank(blackTo)[1] + 1);
           if (epSq && newBoard[epSq] && newBoard[epSq].color === 'w') {
             capturedPieces.w.push(newBoard[epSq]);
@@ -654,19 +682,32 @@ export function resolveTurn(board, m1, m2, currentCastlingRights = null, current
     }
   }
 
-  // New En Passant target
-  let newEnPassantTarget = null;
-  if (whiteMove?.isTwoSquarePawn || (whitePieceObj?.type === 'p' && whiteFrom && whiteTo && Math.abs(parseInt(whiteTo[1], 10) - parseInt(whiteFrom[1], 10)) === 2)) {
+  // New En Passant target (per-color so a 2-square pawn push only grants en passant to the opponent)
+  let epForWhite = null;
+  let epForBlack = null;
+  if (
+    !whiteIsDefend &&
+    (whiteMove?.isTwoSquarePawn || (whitePieceObj?.type === 'p' && whiteFrom && whiteTo && Math.abs(parseInt(whiteTo[1], 10) - parseInt(whiteFrom[1], 10)) === 2)) &&
+    newBoard[whiteTo]?.type === 'p' &&
+    newBoard[whiteTo]?.color === 'w'
+  ) {
     const f = sqToFileRank(whiteFrom)[0];
     const r1 = parseInt(whiteFrom[1], 10) - 1;
     const r2 = parseInt(whiteTo[1], 10) - 1;
-    newEnPassantTarget = toSq(f, Math.round((r1 + r2) / 2));
-  } else if (blackMove?.isTwoSquarePawn || (blackPieceObj?.type === 'p' && blackFrom && blackTo && Math.abs(parseInt(blackTo[1], 10) - parseInt(blackFrom[1], 10)) === 2)) {
+    epForBlack = toSq(f, Math.round((r1 + r2) / 2));
+  }
+  if (
+    !blackIsDefend &&
+    (blackMove?.isTwoSquarePawn || (blackPieceObj?.type === 'p' && blackFrom && blackTo && Math.abs(parseInt(blackTo[1], 10) - parseInt(blackFrom[1], 10)) === 2)) &&
+    newBoard[blackTo]?.type === 'p' &&
+    newBoard[blackTo]?.color === 'b'
+  ) {
     const f = sqToFileRank(blackFrom)[0];
     const r1 = parseInt(blackFrom[1], 10) - 1;
     const r2 = parseInt(blackTo[1], 10) - 1;
-    newEnPassantTarget = toSq(f, Math.round((r1 + r2) / 2));
+    epForWhite = toSq(f, Math.round((r1 + r2) / 2));
   }
+  const newEnPassantTarget = (epForWhite || epForBlack) ? { w: epForWhite || null, b: epForBlack || null } : null;
 
   // Winner evaluation
   const winner = checkGameOver(newBoard);

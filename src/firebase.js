@@ -1,5 +1,5 @@
 import { initializeApp } from 'firebase/app';
-import { getDatabase } from 'firebase/database';
+import { getDatabase, ref, onValue } from 'firebase/database';
 import { getAuth } from 'firebase/auth';
 
 // Replace with your Firebase configuration
@@ -16,3 +16,15 @@ const firebaseConfig = {
 const app = initializeApp(firebaseConfig);
 export const db = getDatabase(app);
 export const auth = getAuth(app);
+
+let serverTimeOffset = 0;
+onValue(ref(db, '.info/serverTimeOffset'), (snap) => {
+  const val = snap.val();
+  if (typeof val === 'number') {
+    serverTimeOffset = val;
+  }
+});
+
+export function getServerNow() {
+  return Date.now() + serverTimeOffset;
+}

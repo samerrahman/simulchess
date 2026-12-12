@@ -32,7 +32,7 @@ import ProfilePage from './ProfilePage';
 import SettingsPage from './SettingsPage';
 import LeaderboardPage from './LeaderboardPage';
 import FriendsPage from './FriendsPage';
-import { auth, db } from './firebase';
+import { auth, db, getServerNow } from './firebase';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { 
   ref, 
@@ -111,6 +111,7 @@ export default function App() {
 
   // Game variant: 'standard' | 'skirmish'
   const [selectedVariant, setSelectedVariant] = useState('standard');
+  const [selectedIsRated, setSelectedIsRated] = useState(true);
 
   const [roomId, setRoomId] = useState('');
   const [inputRoomId, setInputRoomId] = useState('');
@@ -242,18 +243,39 @@ export default function App() {
         updates[`players/${assignedColor}`] = userId;
         const myName = profile?.username || `Guest_${userId.slice(-4).toUpperCase()}`;
         const myElo = profile?.elo || 1200;
-        updates[`playerMeta/${assignedColor}`] = {
+        const myMeta = {
           userId,
           username: myName,
           elo: myElo
         };
+        updates[`playerMeta/${assignedColor}`] = myMeta;
 
         const nextPlayers = { ...players, [assignedColor]: userId };
+        const nextMeta = { ...(data.playerMeta || {}), [assignedColor]: myMeta };
+        let nextTimer = data.timer;
         if (nextPlayers.w && nextPlayers.b && data.status === 'waiting') {
+          const startTs = getServerNow();
           updates['status'] = 'playing';
+          if (data.timer?.enabled) {
+            updates['timer/turnStartedAt'] = startTs;
+            updates['timer/banks'] = { w: 150, b: 150 };
+            updates['timer/submittedAt'] = null;
+            nextTimer = {
+              ...data.timer,
+              turnStartedAt: startTs,
+              banks: { w: 150, b: 150 },
+              submittedAt: null
+            };
+          }
         }
         await update(roomRef, updates);
-        setGameState({ ...data, ...updates, players: nextPlayers });
+        setGameState({
+          ...data,
+          status: updates.status || data.status,
+          players: nextPlayers,
+          playerMeta: nextMeta,
+          ...(nextTimer ? { timer: nextTimer } : {})
+        });
       } else {
         setGameState(data);
       }
@@ -384,7 +406,13 @@ export default function App() {
       if (snap.exists()) {
         const d = snap.val();
         if (d.players?.w && d.players?.b && d.status === 'waiting') {
-          await update(ref(db, `games/${roomId}`), { status: 'playing' });
+          const startUpdates = { status: 'playing' };
+          if (d.timer?.enabled) {
+            startUpdates['timer/turnStartedAt'] = getServerNow();
+            startUpdates['timer/banks'] = { w: 150, b: 150 };
+            startUpdates['timer/submittedAt'] = null;
+          }
+          await update(ref(db, `games/${roomId}`), startUpdates);
         }
       }
     } catch (e) {
@@ -476,9 +504,11 @@ export default function App() {
   }, [queueKey, queuedRoomId]);
 
   // Execute Public Matchmaking
-  const executeFindPublic = useCallback(async (customProf = null, forcedVariant = null) => {
+  const executeFindPublic = useCallback(async (customProf = null, forcedVariant = null, forcedIsRated = null) => {
     const activeVariant = forcedVariant || selectedVariant;
+    const activeIsRated = forcedIsRated !== null ? Boolean(forcedIsRated) : selectedIsRated;
     setSelectedVariant(activeVariant);
+    setSelectedIsRated(activeIsRated);
     setIsSearchingMatch(true);
     setQueueSeconds(0);
     setErrorMsg('');
@@ -498,16 +528,24 @@ export default function App() {
         for (const [qKey, queueVal] of Object.entries(queueObj)) {
           const queuedId = typeof queueVal === 'string' ? queueVal : queueVal?.roomId;
           const queuedVariant = typeof queueVal === 'object' ? (queueVal.variant || 'standard') : 'standard';
+          const queuedIsRated = typeof queueVal === 'object' && queueVal.isRated !== undefined ? Boolean(queueVal.isRated) : true;
 
-          // Match only if the room's variant matches the selected variant
-          if (queuedVariant !== activeVariant) continue;
+          // Match only if the room's variant and rated mode match
+          if (queuedVariant !== activeVariant || queuedIsRated !== activeIsRated) continue;
 
           await remove(ref(db, `queue/${qKey}`));
 
           const gameSnap = await get(ref(db, `games/${queuedId}`));
           if (gameSnap.exists()) {
             const data = gameSnap.val();
-            if (!data.players || (!data.players.w && !data.players.b)) {
+            if (
+              !data.players ||
+              (!data.players.w && !data.players.b) ||
+              data.status !== 'waiting' ||
+              (data.players.w && data.players.b) ||
+              data.players.w === userId ||
+              data.players.b === userId
+            ) {
               continue;
             }
 
@@ -529,16 +567,36 @@ export default function App() {
 
             if (assignedColor !== 'spectator') {
               const fullPlayers = { ...data.players, [assignedColor]: userId };
+              const nextMeta = {
+                ...(data.playerMeta || {}),
+                ...(updates[`playerMeta/${assignedColor}`] ? { [assignedColor]: updates[`playerMeta/${assignedColor}`] } : {})
+              };
+              let nextTimer = data.timer;
               if (fullPlayers.w && fullPlayers.b && data.status === 'waiting') {
+                const startTs = getServerNow();
                 updates['status'] = 'playing';
                 // Auto-start Showdown ladder timer
                 updates['timer/enabled'] = true;
                 updates['timer/turnLimit'] = 60;
                 updates['timer/banks'] = { w: 150, b: 150 };
-                updates['timer/turnStartedAt'] = Date.now();
+                updates['timer/turnStartedAt'] = startTs;
+                updates['timer/submittedAt'] = null;
+                nextTimer = {
+                  enabled: true,
+                  turnLimit: 60,
+                  banks: { w: 150, b: 150 },
+                  turnStartedAt: startTs,
+                  submittedAt: null
+                };
               }
               await update(ref(db, `games/${queuedId}`), updates);
-              setGameState({ ...data, ...updates, players: fullPlayers });
+              setGameState({
+                ...data,
+                status: updates.status || data.status,
+                players: fullPlayers,
+                playerMeta: nextMeta,
+                ...(nextTimer ? { timer: nextTimer } : {})
+              });
             }
             break;
           }
@@ -562,9 +620,14 @@ export default function App() {
         };
         initialGame.status = 'waiting';
         initialGame.variant = activeVariant;
+        initialGame.isRated = activeIsRated;
 
         await set(ref(db, `games/${newRoomId}`), initialGame);
-        const newQueueRef = await push(ref(db, 'queue'), { roomId: newRoomId, variant: activeVariant });
+        const newQueueRef = await push(ref(db, 'queue'), {
+          roomId: newRoomId,
+          variant: activeVariant,
+          isRated: activeIsRated
+        });
         setQueueKey(newQueueRef.key);
         setQueuedRoomId(newRoomId);
         setColor('w');
@@ -575,7 +638,7 @@ export default function App() {
       setErrorMsg("Matchmaking error: " + err.message);
       setIsSearchingMatch(false);
     }
-  }, [userId, profile, selectedVariant]);
+  }, [userId, profile, selectedVariant, selectedIsRated]);
 
   // Execute Private Room Creation
   const executeCreatePrivate = useCallback(async (customProf = null, forcedVariant = null) => {
@@ -620,13 +683,14 @@ export default function App() {
   // Quick match trigger from Lichess grid
   const handleQuickPair = useCallback((variant = 'standard', isRated = true) => {
     setSelectedVariant(variant);
+    setSelectedIsRated(isRated);
     if (!hasChosenName && isRated) {
-      setPendingAction({ type: 'find_match', variant });
+      setPendingAction({ type: 'find_match', variant, isRated });
       setAuthModalMode('choose_name');
       setShowAuthModal(true);
       return;
     }
-    executeFindPublic(null, variant);
+    executeFindPublic(null, variant, isRated);
   }, [hasChosenName, executeFindPublic]);
 
 
@@ -700,8 +764,9 @@ export default function App() {
 
     if (pendingAction === 'find_match' || pendingAction?.type === 'find_match') {
       const v = pendingAction?.variant || selectedVariant;
+      const r = pendingAction?.isRated !== undefined ? pendingAction.isRated : selectedIsRated;
       setPendingAction(null);
-      executeFindPublic(updated, v);
+      executeFindPublic(updated, v, r);
     } else if (pendingAction === 'create_room' || pendingAction?.type === 'create_room') {
       const v = pendingAction?.variant || selectedVariant;
       setPendingAction(null);
@@ -711,7 +776,7 @@ export default function App() {
       setPendingAction(null);
       joinRoomById(targetRoom, true);
     }
-  }, [userId, authUser, pendingAction, executeFindPublic, executeCreatePrivate, joinRoomById, selectedVariant]);
+  }, [userId, authUser, pendingAction, executeFindPublic, executeCreatePrivate, joinRoomById, selectedVariant, selectedIsRated]);
 
   // Handle successful auth or logout
   const handleAuthSuccess = useCallback(async (user) => {
@@ -728,8 +793,9 @@ export default function App() {
 
     if (pendingAction === 'find_match' || pendingAction?.type === 'find_match') {
       const v = pendingAction?.variant || selectedVariant;
+      const r = pendingAction?.isRated !== undefined ? pendingAction.isRated : selectedIsRated;
       setPendingAction(null);
-      executeFindPublic(null, v);
+      executeFindPublic(null, v, r);
     } else if (pendingAction === 'create_room' || pendingAction?.type === 'create_room') {
       const v = pendingAction?.variant || selectedVariant;
       setPendingAction(null);
@@ -739,7 +805,7 @@ export default function App() {
       setPendingAction(null);
       joinRoomById(targetRoom, true);
     }
-  }, [anonUserId, pendingAction, executeFindPublic, executeCreatePrivate, joinRoomById, selectedVariant]);
+  }, [anonUserId, pendingAction, executeFindPublic, executeCreatePrivate, joinRoomById, selectedVariant, selectedIsRated]);
 
   // Log out user
   const handleLogout = useCallback(async () => {
@@ -1127,7 +1193,7 @@ export default function App() {
                         </div>
                         <h3 className="queue-headline">Waiting for opponent...</h3>
                         <p className="queue-detail">
-                          {selectedVariant === 'skirmish' ? '6×6 Skirmish' : '8×8 Standard'} • Rated Match
+                          {selectedVariant === 'skirmish' ? '6×6 Skirmish' : '8×8 Standard'} • {selectedIsRated ? 'Rated Match' : 'Casual Match'}
                         </p>
                         <p className="queue-timer-clock">
                           Elapsed: {Math.floor(queueSeconds / 60)}:{String(queueSeconds % 60).padStart(2, '0')}

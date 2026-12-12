@@ -38,8 +38,17 @@ export default function NativeChessboard({
 
   // Track animations ONLY when a genuinely NEW turn's lastMoves arrives
   useEffect(() => {
-    if (!lastMoves || !lastMoves.moves || lastMoves.moves.length === 0) return;
-    if (lastMoves.turn <= lastTurnAnimatedRef.current) return;
+    if (!lastMoves || !lastMoves.moves || lastMoves.moves.length === 0) {
+      lastTurnAnimatedRef.current = 0;
+      const clearTimer = setTimeout(() => {
+        setAnimatedMoves([]);
+        setSelectedSquare(null);
+        setDraggedSquare(null);
+        setPendingPromotion(null);
+      }, 0);
+      return () => clearTimeout(clearTimer);
+    }
+    if (lastMoves.turn === lastTurnAnimatedRef.current) return;
 
     lastTurnAnimatedRef.current = lastMoves.turn;
 

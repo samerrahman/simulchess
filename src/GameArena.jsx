@@ -30,8 +30,8 @@ import {
   Eye
 } from 'lucide-react';
 import HowToPlayModal from './HowToPlayModal';
-import { ref, update } from 'firebase/database';
-import { db } from './firebase';
+import { ref, update, runTransaction } from 'firebase/database';
+import { db, getServerNow } from './firebase';
 import NativeChessboard from './NativeChessboard';
 import { ChessPiece } from './ChessPiece';
 import { 
@@ -63,8 +63,9 @@ export default function GameArena(props) {
   const [reactionCooldown, setReactionCooldown] = useState(0);
   const [activeReaction, setActiveReaction] = useState(null);
   const [showHowToPlay, setShowHowToPlay] = useState(false);
-  const [now, setNow] = useState(() => Date.now());
+  const [now, setNow] = useState(() => getServerNow());
   const lastWarnedSecRef = useRef(null);
+  const timeoutClaimInFlightRef = useRef(false);
 
   // Elo post-game calculation record
   const [eloResult, setEloResult] = useState(null);
@@ -143,26 +144,82 @@ export default function GameArena(props) {
   // Pokémon Showdown Timer Real-Time Ticking
   const timerData = gameState?.timer;
   const isTimerActive = Boolean(timerData?.enabled && gameState?.status === 'playing');
+  const historyLen = gameState?.history ? gameState.history.length : 0;
+
+  // Reset local post-game and turn states on both clients when a match/rematch starts at Turn 1
+  useEffect(() => {
+    if (
+      gameState?.status === 'playing' &&
+      (gameState?.turnCount || 1) === 1 &&
+      historyLen === 0
+    ) {
+      lastWarnedSecRef.current = null;
+      timeoutClaimInFlightRef.current = false;
+      const resetTimer = setTimeout(() => {
+        setStagedInfo({ turn: 1, move: null });
+        setEloResult(null);
+        setReviewTurnIndex(null);
+        setIsPlayingReplay(false);
+        setIsModalDismissed(false);
+        setNow(getServerNow());
+      }, 0);
+      return () => clearTimeout(resetTimer);
+    }
+  }, [gameState?.status, gameState?.turnCount, historyLen]);
+
+  // Ensure timer has a valid turnStartedAt timestamp once status is 'playing'
+  useEffect(() => {
+    if (!isTimerActive || !roomId || isSpectator || timerData?.turnStartedAt) return;
+    runTransaction(ref(db, `games/${roomId}/timer/turnStartedAt`), (current) => current || getServerNow());
+  }, [isTimerActive, roomId, isSpectator, timerData?.turnStartedAt]);
 
   useEffect(() => {
     if (!isTimerActive) return;
+    lastWarnedSecRef.current = null;
+    const syncTimer = setTimeout(() => {
+      setNow(getServerNow());
+    }, 0);
     const interval = setInterval(() => {
-      setNow(Date.now());
-    }, 500);
-    return () => clearInterval(interval);
-  }, [isTimerActive]);
+      setNow(getServerNow());
+    }, 250);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        setNow(getServerNow());
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      clearTimeout(syncTimer);
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [isTimerActive, timerData?.turnStartedAt]);
 
+  const effectiveNow = timerData?.turnStartedAt ? Math.max(now, timerData.turnStartedAt) : now;
   const turnElapsed = isTimerActive && timerData?.turnStartedAt
-    ? Math.max(0, Math.floor((now - timerData.turnStartedAt) / 1000))
+    ? Math.max(0, Math.floor((effectiveNow - timerData.turnStartedAt) / 1000))
     : 0;
 
-  const wBank = Math.max(0, (timerData?.banks?.w ?? 150) - (gameState?.submitted?.w ? 0 : turnElapsed));
-  const bBank = Math.max(0, (timerData?.banks?.b ?? 150) - (gameState?.submitted?.b ? 0 : turnElapsed));
-  const turnLimit = timerData?.turnLimit ?? 60;
-  const turnRemaining = Math.max(0, turnLimit - turnElapsed);
+  const wSubmittedElapsed =
+    gameState?.submitted?.w && timerData?.submittedAt?.w && timerData?.turnStartedAt
+      ? Math.max(0, Math.floor((timerData.submittedAt.w - timerData.turnStartedAt) / 1000))
+      : 0;
+  const bSubmittedElapsed =
+    gameState?.submitted?.b && timerData?.submittedAt?.b && timerData?.turnStartedAt
+      ? Math.max(0, Math.floor((timerData.submittedAt.b - timerData.turnStartedAt) / 1000))
+      : 0;
 
-  const wEffective = Math.min(wBank, turnRemaining);
-  const bEffective = Math.min(bBank, turnRemaining);
+  const wTurnSpent = gameState?.submitted?.w ? wSubmittedElapsed : turnElapsed;
+  const bTurnSpent = gameState?.submitted?.b ? bSubmittedElapsed : turnElapsed;
+
+  const wBank = Math.max(0, (timerData?.banks?.w ?? 150) - wTurnSpent);
+  const bBank = Math.max(0, (timerData?.banks?.b ?? 150) - bTurnSpent);
+  const turnLimit = timerData?.turnLimit ?? 60;
+  const wTurnRemaining = Math.max(0, turnLimit - wTurnSpent);
+  const bTurnRemaining = Math.max(0, turnLimit - bTurnSpent);
+
+  const wEffective = Math.min(wBank, wTurnRemaining);
+  const bEffective = Math.min(bBank, bTurnRemaining);
 
   const myEffective = myColor === 'w' ? wEffective : bEffective;
   const enemyEffective = myColor === 'w' ? bEffective : wEffective;
@@ -186,26 +243,63 @@ export default function GameArena(props) {
 
   // Timeout Forfeit Evaluation
   useEffect(() => {
-    if (!isTimerActive || !roomId) return;
-    const isPrimaryResolver = myColor === 'w' || (myColor === 'b' && !gameState?.players?.w);
-    if (!isPrimaryResolver) return;
+    if (!isTimerActive || !roomId || isSpectator || !timerData?.turnStartedAt) return;
+    if (gameState?.submitted?.w && gameState?.submitted?.b) return;
+    const whiteExpired = wEffective <= 0 && !gameState?.submitted?.w;
+    const blackExpired = bEffective <= 0 && !gameState?.submitted?.b;
+    if (!whiteExpired && !blackExpired) return;
+    if (timeoutClaimInFlightRef.current) return;
 
-    if (wEffective <= 0 && !gameState?.submitted?.w) {
-      sounds.playTimeoutBuzzer();
-      update(ref(db, `games/${roomId}`), {
-        status: 'b_won',
-        finishReason: 'timeout',
-        forfeitedColor: 'w'
+    timeoutClaimInFlightRef.current = true;
+    runTransaction(ref(db, `games/${roomId}`), (current) => {
+      if (!current || current.status !== 'playing' || !current.timer?.enabled || !current.timer?.turnStartedAt) {
+        return undefined;
+      }
+      if (current.submitted?.w && current.submitted?.b) {
+        return undefined;
+      }
+
+      const elapsed = Math.max(0, Math.floor((getServerNow() - current.timer.turnStartedAt) / 1000));
+      const tLimit = current.timer.turnLimit ?? 60;
+      const wBankLeft = (current.timer.banks?.w ?? 150) - elapsed;
+      const bBankLeft = (current.timer.banks?.b ?? 150) - elapsed;
+      const turnLeft = tLimit - elapsed;
+
+      const wTimedOut = !current.submitted?.w && Math.min(wBankLeft, turnLeft) <= 0;
+      const bTimedOut = !current.submitted?.b && Math.min(bBankLeft, turnLeft) <= 0;
+      if (!wTimedOut && !bTimedOut) {
+        return undefined;
+      }
+
+      if (wTimedOut && bTimedOut) {
+        current.status = 'draw';
+        current.finishReason = 'timeout';
+        current.forfeitedColor = 'both';
+      } else if (wTimedOut) {
+        current.status = 'b_won';
+        current.finishReason = 'timeout';
+        current.forfeitedColor = 'w';
+      } else {
+        current.status = 'w_won';
+        current.finishReason = 'timeout';
+        current.forfeitedColor = 'b';
+      }
+      current.timer.turnStartedAt = null;
+      current.timer.submittedAt = null;
+      return current;
+    })
+      .then(({ committed }) => {
+        if (committed) {
+          sounds.playTimeoutBuzzer();
+        }
+      })
+      .catch((err) => {
+        console.error('Timeout claim transaction failed:', err);
+      })
+      .finally(() => {
+        timeoutClaimInFlightRef.current = false;
       });
-    } else if (bEffective <= 0 && !gameState?.submitted?.b) {
-      sounds.playTimeoutBuzzer();
-      update(ref(db, `games/${roomId}`), {
-        status: 'w_won',
-        finishReason: 'timeout',
-        forfeitedColor: 'b'
-      });
-    }
-  }, [isTimerActive, wEffective, bEffective, gameState?.submitted, myColor, roomId, gameState?.players]);
+  }, [isTimerActive, roomId, isSpectator, timerData?.turnStartedAt, wEffective, bEffective, gameState?.submitted]);
 
   // Toggle Timer On/Off
   async function handleToggleTimer() {
@@ -213,14 +307,19 @@ export default function GameArena(props) {
     const currentEnabled = Boolean(gameState?.timer?.enabled);
     if (currentEnabled) {
       await update(ref(db, `games/${roomId}/timer`), {
-        enabled: false
+        enabled: false,
+        turnStartedAt: null,
+        submittedAt: null
       });
     } else {
+      const nowTs = getServerNow();
+      setNow(nowTs);
       await update(ref(db, `games/${roomId}/timer`), {
         enabled: true,
         turnLimit: 60,
         banks: { w: 150, b: 150 },
-        turnStartedAt: Date.now()
+        turnStartedAt: gameState?.status === 'playing' ? nowTs : null,
+        submittedAt: null
       });
     }
   }
@@ -280,23 +379,31 @@ export default function GameArena(props) {
       };
 
       const currentTimer = gameState?.timer;
-      let nextTimer = null;
-      if (currentTimer?.enabled) {
-        const turnDur = currentTimer.turnStartedAt
-          ? Math.max(0, Math.floor((Date.now() - currentTimer.turnStartedAt) / 1000))
-          : 0;
-        nextTimer = {
-          enabled: true,
-          turnLimit: currentTimer.turnLimit || 60,
-          banks: {
-            w: Math.max(0, (currentTimer.banks?.w ?? 150) - turnDur),
-            b: Math.max(0, (currentTimer.banks?.b ?? 150) - turnDur)
-          },
-          turnStartedAt: Date.now()
-        };
-      }
+      const resolveSubmittedAtW = currentTimer?.submittedAt?.w || getServerNow();
+      const resolveSubmittedAtB = currentTimer?.submittedAt?.b || getServerNow();
 
       const timer = setTimeout(() => {
+        const nowTs = getServerNow();
+        let nextTimer = null;
+        if (currentTimer?.enabled) {
+          const wDur = currentTimer.turnStartedAt
+            ? Math.max(0, Math.floor((resolveSubmittedAtW - currentTimer.turnStartedAt) / 1000))
+            : 0;
+          const bDur = currentTimer.turnStartedAt
+            ? Math.max(0, Math.floor((resolveSubmittedAtB - currentTimer.turnStartedAt) / 1000))
+            : 0;
+          nextTimer = {
+            enabled: true,
+            turnLimit: currentTimer.turnLimit || 60,
+            banks: {
+              w: Math.max(1, (currentTimer.banks?.w ?? 150) - wDur),
+              b: Math.max(1, (currentTimer.banks?.b ?? 150) - bDur)
+            },
+            turnStartedAt: newStatus === 'playing' ? nowTs : null,
+            submittedAt: null
+          };
+        }
+
         update(ref(db, `games/${roomId}`), {
           board: turnResult.newBoard,
           castlingRights: turnResult.newCastlingRights,
@@ -357,8 +464,17 @@ export default function GameArena(props) {
             prevWhiteElo: wMeta?.elo || 1200,
             prevBlackElo: bMeta?.elo || 1200
           };
-          update(ref(db, `games/${roomId}`), { eloSummary: fullSummary });
-          setEloResult(fullSummary);
+          runTransaction(ref(db, `games/${roomId}`), (current) => {
+            if (!current || !['w_won', 'b_won', 'draw'].includes(current.status) || current.eloSummary) {
+              return undefined;
+            }
+            current.eloSummary = fullSummary;
+            return current;
+          }).then(({ committed }) => {
+            if (committed) {
+              setEloResult(fullSummary);
+            }
+          });
         }
       });
     } else if (whiteId && blackId && !eloResult) {
@@ -385,20 +501,28 @@ export default function GameArena(props) {
     if (!gameState || myStatus || gameState.status !== 'playing' || !roomId || isSpectator) return;
     sounds.playLockIn();
     setStagedInfo({ turn: gameState.turnCount || 1, move });
-    await update(ref(db, `games/${roomId}`), {
+    const updates = {
       [`pendingMoves/${myColor}`]: move,
       [`submitted/${myColor}`]: true
-    });
+    };
+    if (gameState?.timer?.enabled) {
+      updates[`timer/submittedAt/${myColor}`] = getServerNow();
+    }
+    await update(ref(db, `games/${roomId}`), updates);
   }
 
   // Cancel / Undo Move before opponent submits
   const handleUndoMove = useCallback(async () => {
     if (!gameState || !myStatus || !roomId || isSpectator || enemyStatus) return;
     setStagedInfo({ turn: gameState.turnCount || 1, move: null });
-    await update(ref(db, `games/${roomId}`), {
+    const updates = {
       [`pendingMoves/${myColor}`]: null,
       [`submitted/${myColor}`]: false
-    });
+    };
+    if (gameState?.timer?.enabled) {
+      updates[`timer/submittedAt/${myColor}`] = null;
+    }
+    await update(ref(db, `games/${roomId}`), updates);
   }, [gameState, myStatus, roomId, isSpectator, enemyStatus, myColor]);
 
   // Pressing Escape key undoes lock-in if opponent hasn't submitted yet
@@ -599,43 +723,78 @@ export default function GameArena(props) {
   const enemyRematchOffer = gameState.rematchOffers ? !!gameState.rematchOffers[enemyColor] : false;
 
   async function handleOfferRematch() {
-    if (isSpectator || !roomId) return;
+    if (isSpectator || !roomId || (myColor !== 'w' && myColor !== 'b')) return;
 
-    // If opponent already requested rematch, accepting starts the new game!
-    if (enemyRematchOffer) {
-      const initial = createInitialGameState(gameState?.variant || 'standard');
-      const updatedMeta = { ...gameState.playerMeta };
-      if (eloResult && !eloResult.isUnrated) {
-        if (updatedMeta.w) updatedMeta.w.elo = eloResult.newWhiteElo;
-        if (updatedMeta.b) updatedMeta.b.elo = eloResult.newBlackElo;
+    const latestLocalElo = eloResult;
+    const { committed, snapshot } = await runTransaction(ref(db, `games/${roomId}`), (current) => {
+      if (!current || !['w_won', 'b_won', 'draw'].includes(current.status)) {
+        return undefined;
       }
 
-      await update(ref(db, `games/${roomId}`), {
-        board: initial.board,
-        castlingRights: initial.castlingRights,
-        enPassantTarget: null,
-        turnCount: 1,
-        status: 'playing',
-        submitted: { w: false, b: false },
-        pendingMoves: { w: null, b: null },
-        capturedPieces: { w: [], b: [] },
-        lastEvents: [],
-        history: [],
-        eloProcessed: false,
-        eloSummary: null,
-        rematchOffers: { w: false, b: false },
-        playerMeta: updatedMeta
-      });
+      const offers = {
+        w: Boolean(current.rematchOffers?.w),
+        b: Boolean(current.rematchOffers?.b),
+        [myColor]: true
+      };
+
+      // When both players agree, atomically reset board, history, Elo flags, and timers
+      if (offers.w && offers.b) {
+        const initial = createInitialGameState(current.variant || 'standard');
+        const updatedMeta = {
+          w: current.playerMeta?.w ? { ...current.playerMeta.w } : null,
+          b: current.playerMeta?.b ? { ...current.playerMeta.b } : null
+        };
+        const latestElo = latestLocalElo || current.eloSummary;
+        if (latestElo && current.isRated !== false) {
+          if (updatedMeta.w && latestElo.newWhiteElo) updatedMeta.w.elo = latestElo.newWhiteElo;
+          if (updatedMeta.b && latestElo.newBlackElo) updatedMeta.b.elo = latestElo.newBlackElo;
+        }
+
+        const nowTs = getServerNow();
+        const timerEnabled = Boolean(current.timer?.enabled);
+
+        current.board = initial.board;
+        current.castlingRights = initial.castlingRights;
+        current.enPassantTarget = null;
+        current.turnCount = 1;
+        current.status = 'playing';
+        current.finishReason = null;
+        current.forfeitedColor = null;
+        current.submitted = { w: false, b: false };
+        current.pendingMoves = { w: null, b: null };
+        current.capturedPieces = { w: [], b: [] };
+        current.lastEvents = [];
+        current.lastMoves = null;
+        current.history = [];
+        current.eloProcessed = false;
+        current.eloSummary = null;
+        current.rematchOffers = { w: false, b: false };
+        current.playerMeta = updatedMeta;
+        current.timer = {
+          enabled: timerEnabled,
+          turnLimit: current.timer?.turnLimit || 60,
+          banks: { w: 150, b: 150 },
+          turnStartedAt: timerEnabled ? nowTs : null,
+          submittedAt: null,
+          lastTickAt: null
+        };
+        return current;
+      }
+
+      current.rematchOffers = offers;
+      return current;
+    });
+
+    const nextState = snapshot?.val();
+    if (committed && nextState?.status === 'playing') {
+      setNow(nextState.timer?.turnStartedAt || getServerNow());
+      lastWarnedSecRef.current = null;
+      timeoutClaimInFlightRef.current = false;
       setStagedInfo({ turn: 1, move: null });
       setEloResult(null);
       setReviewTurnIndex(null);
       setIsPlayingReplay(false);
       setIsModalDismissed(false);
-    } else {
-      // Otherwise record my offer in Firebase
-      await update(ref(db, `games/${roomId}/rematchOffers`), {
-        [myColor]: true
-      });
     }
   }
 
@@ -1250,7 +1409,9 @@ export default function GameArena(props) {
 
             <p className="modal-subtitle">
               {gameState.finishReason === 'timeout'
-                ? `${gameState.forfeitedColor === 'w' ? (whiteMeta?.username || 'White') : (blackMeta?.username || 'Black')} forfeited due to timeout.`
+                ? gameState.forfeitedColor === 'both'
+                  ? 'Both players forfeited due to timeout.'
+                  : `${gameState.forfeitedColor === 'w' ? (whiteMeta?.username || 'White') : (blackMeta?.username || 'Black')} forfeited due to timeout.`
                 : gameState.status === 'draw'
                 ? 'Both Kings fell simultaneously in battle or mutual annihilation occurred!'
                 : gameState.status === 'w_won'
