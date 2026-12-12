@@ -23,3 +23,11 @@ dist-ssr
 *.sln
 *.sw?
 .firebase
+bench/results
+.env
+.env.*
+!.env.example
+wandb/
+.venv-wandb/
+__pycache__/
+*.pyc

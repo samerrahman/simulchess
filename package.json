@@ -7,7 +7,13 @@
     "dev": "vite",
     "build": "vite build",
     "lint": "eslint .",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "bench": "node bench/run.js",
+    "bench:tournament": "node bench/tournament.js",
+    "bench:replay": "node bench/replay.js",
+    "bench:wandb": "node bench/wandb.js",
+    "bench:check": "node bench/check-keys.js",
+    "bench:test": "node bench/test-rules.js"
   },
   "dependencies": {
     "chess.js": "^1.4.0",
