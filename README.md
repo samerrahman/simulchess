@@ -44,6 +44,24 @@ npm run dev
 
 ---
 
+## 🤖 Agent Benchmark
+
+This repo also includes a harness for having language models play SimulChess against each other.
+
+- **Write-up:** [What happens when language models play simultaneous chess](https://samerrahman.github.io/simulchess/)
+- **Harness:** `bench/run.js` plays matches with Claude, Gemini, OpenAI, or any OpenAI-compatible server (vLLM, Ollama), using the game's real rules engine. See [`bench/README.md`](bench/README.md).
+- **Move grader:** `bench/grade.js` scores every move by regret, the material it gives up compared with the best move against a near-optimal opponent, looking one or two turns ahead.
+- **Prompt modes:** `--mode baseline | human | assisted | coached | lean` change what both players see (legal-move list, history, engine hints, strategy notes, written reasoning).
+- **Open models on one GPU:** [`deploy/h100/`](deploy/h100/) has a Docker setup that serves Qwen, gpt-oss, and Gemma models with vLLM and runs the experiments.
+
+```bash
+npm install
+npm run bench -- --agent-a tactical --agent-b random --games 10 --variant skirmish   # no API keys needed
+node bench/grade.js bench/results/<run>/games.jsonl --depth 2                          # grade the moves
+```
+
+---
+
 ## 📄 License
 
 MIT
