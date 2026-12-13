@@ -14,14 +14,14 @@ Two models can share the GPU at once ("slot A" on port 8001, "slot B" on port 80
 ## Quick start
 
 ```bash
-git clone https://github.com/samerrahman/simulchess.git && cd simulchess/deploy/h100
+git clone https://github.com/samerrahman/simulchess-agents.git && cd simulchess-agents/deploy/h100
 ./up.sh qwen4-35b qwen3.8-27b          # start two models (first run downloads weights)
 ./play.sh qwen4-35b qwen3.8-27b --games 4 --mode baseline   # smoke test
 ./phase1.sh                             # all five modes, 20 games each, then grades them
 ```
 
 Results land in `bench/results/` on the host. `bench/results/phase1-graded/` has per-move grades.
-Copy them back with `scp -r <box>:simulchess/bench/results ./bench/`.
+Copy them back with `scp -r <box>:simulchess-agents/bench/results ./bench/`.
 
 ## Models (`models.sh`)
 
