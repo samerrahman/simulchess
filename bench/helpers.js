@@ -79,3 +79,23 @@ export function calculatorTexts(board, cr, ep, variant, wl, bl, depth = 2, { tau
     '  Opponent\'s most likely moves: ' + likely(sol.p, wl, rows)].join('\n');
   return { w: wText, b: bText };
 }
+
+// Equilibrium strategy for both sides: each legal move with its probability under the
+// near-optimal (softmax) equilibrium and its expected value, looking `depth` turns ahead.
+// Moves outside the depth-2 candidate set get probability 0.
+export function engineStrategy(board, cr, ep, variant, wl, bl, depth = 2, { tau = 1, candidates = 8 } = {}) {
+  let M = immediateMatrix(board, wl, bl, cr, ep);
+  let sol = solveMatrix(M, { tau });
+  let rows = wl.map((_, i) => i), cols = bl.map((_, j) => j);
+  if (depth >= 2) {
+    const top = (probs, k) => probs.map((v, i) => [v, i]).sort((a, b) => b[0] - a[0]).slice(0, k).map(([, i]) => i).sort((a, b) => a - b);
+    rows = top(sol.p, candidates); cols = top(sol.q, candidates);
+    const cache = new Map();
+    M = rows.map((r) => cols.map((c) => { const tr = resolveTurn(board, wl[r], bl[c], cr, ep); return payoff(board, tr) + nextTurnValue(tr, variant, tau, cache); }));
+    sol = solveMatrix(M, { tau });
+  }
+  return {
+    w: rows.map((r, k) => ({ move: wl[r], prob: sol.p[k], value: sol.vsQ[k] })),
+    b: cols.map((c, k) => ({ move: bl[c], prob: sol.q[k], value: -sol.vsP[k] })),
+  };
+}

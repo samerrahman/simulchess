@@ -31,3 +31,4 @@ wandb/
 .venv-wandb/
 __pycache__/
 *.pyc
+.venv-vast/
