@@ -7,6 +7,17 @@ function addUsage(acc, delta) {
   acc.reasoningTokens += Number(delta.reasoningTokens || 0);
 }
 
+// Account-level failures (billing, auth, permissions) aren't the model's fault:
+// abort the run instead of scoring the game as a forfeit.
+export class FatalProviderError extends Error {}
+
+function isFatalProviderError(err) {
+  const status = Number(err?.status || 0);
+  const msg = String(err?.message || '');
+  if (status === 401 || status === 402 || status === 403) return true;
+  return /credit|billing|prepay|insufficient.?(funds|balance)|payment required|invalid.?api.?key|permission denied/i.test(msg);
+}
+
 class BaseLLMAgent {
   constructor(options = {}) {
     this.kind = 'llm';
@@ -34,17 +45,27 @@ class BaseLLMAgent {
     let lastRaw = '';
     let lastReasoning = '';
     let lastThoughtSummary = '';
+    const popts = ctx.promptOptions || {};
+    const systemPrompt = ctx.systemPrompt || SYSTEM_PROMPT;
+    // In retry-until-legal mode, illegal moves are re-asked (without revealing the legal list)
+    // up to a safety cap; API errors keep the normal retry budget.
+    const illegalBudget = popts.retryUntilLegal ? Number(popts.maxIllegalRetries || 25) : this.maxRetries;
+    let apiFailures = 0;
 
-    for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+    for (let attempt = 0; attempt <= Math.max(this.maxRetries, illegalBudget); attempt++) {
       const t0 = performance.now();
       let res;
       try {
-        res = await this.callModel(SYSTEM_PROMPT, messages);
+        res = await this.callModel(systemPrompt, messages);
       } catch (err) {
         totalLatencyMs += performance.now() - t0;
         lastError = err?.message || String(err);
+        if (isFatalProviderError(err)) {
+          throw new FatalProviderError(`[${this.name}] ${lastError}`);
+        }
         const isDailyQuota = /\bper day\b/i.test(lastError) || /retry in \d+h/i.test(lastError);
-        if (!isDailyQuota && attempt < this.maxRetries) {
+        apiFailures++;
+        if (!isDailyQuota && apiFailures <= this.maxRetries) {
           const retryMatch = lastError.match(/retry in (\d+(?:\.\d+)?)s/i);
           const delayMs = retryMatch
             ? Math.min(25000, Math.ceil(Number(retryMatch[1]) * 1000) + 500)
@@ -78,6 +99,7 @@ class BaseLLMAgent {
       if (parsed.ok) {
         return {
           move: parsed.move,
+          note: parsed.note || '',
           reasoning: lastReasoning,
           thoughtSummary: lastThoughtSummary,
           raw: lastRaw,
@@ -91,13 +113,14 @@ class BaseLLMAgent {
 
       invalidAttempts++;
       lastError = parsed.error;
-      if (attempt < this.maxRetries) {
-        messages.push({ role: 'assistant', content: lastRaw || '(empty)' });
-        messages.push({
-          role: 'user',
-          content: `Invalid response: ${parsed.error}. Pick a single legal UCI move from the legal moves list and reply ONLY with JSON: {"reasoning": "...", "move": "<uci>"}`,
-        });
-      }
+      if (invalidAttempts > illegalBudget) break;
+      messages.push({ role: 'assistant', content: lastRaw || '(empty)' });
+      messages.push({
+        role: 'user',
+        content: popts.legalMoves === false
+          ? `Invalid response: ${parsed.error}. That move cannot be played in this position. Choose a different legal move and reply ONLY with the same JSON format as before.`
+          : `Invalid response: ${parsed.error}. Pick a single legal UCI move from the legal moves list and reply ONLY with JSON: {"reasoning": "...", "move": "<uci>"}`,
+      });
     }
 
     return {
@@ -134,13 +157,20 @@ export class AnthropicAgent extends BaseLLMAgent {
     }
   }
 
+  // Claude 4.7+ and the 5.x family reject sampling params (temperature) and
+  // fixed thinking budgets; thinking is adaptive and controlled via effort.
+  isModernClaude() {
+    return /^claude-(opus-4-[78]|(opus|sonnet|haiku|fable|mythos)-5)/.test(this.model);
+  }
+
   async callModel(systemPrompt, messages) {
     const apiKey = this.getApiKey();
+    const modern = this.isModernClaude();
     const body = {
       model: this.model,
       max_tokens:
-        this.thinking === 'adaptive'
-          ? Math.max(this.maxTokens, 1600)
+        modern || this.thinking === 'adaptive'
+          ? Math.max(this.maxTokens, 8000)
           : typeof this.thinking === 'number' && this.thinking > 0
           ? Math.max(this.maxTokens, this.thinking + 512)
           : this.maxTokens,
@@ -148,7 +178,9 @@ export class AnthropicAgent extends BaseLLMAgent {
       messages,
     };
 
-    if (this.thinking === 'adaptive') {
+    if (modern) {
+      // Omit `thinking` (runs adaptive by default) and `temperature`.
+    } else if (this.thinking === 'adaptive') {
       body.thinking = { type: 'adaptive' };
     } else if (typeof this.thinking === 'number' && this.thinking > 0) {
       body.thinking = { type: 'enabled', budget_tokens: this.thinking };
@@ -174,7 +206,7 @@ export class AnthropicAgent extends BaseLLMAgent {
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
       const msg = data?.error?.message || `HTTP ${resp.status}`;
-      throw new Error(`Anthropic API error: ${msg}`);
+      throw Object.assign(new Error(`Anthropic API error: ${msg}`), { status: resp.status });
     }
 
     const textParts = [];
@@ -279,7 +311,7 @@ export class GeminiAgent extends BaseLLMAgent {
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
       const msg = data?.error?.message || `HTTP ${resp.status}`;
-      throw new Error(`Gemini API error: ${msg}`);
+      throw Object.assign(new Error(`Gemini API error: ${msg}`), { status: resp.status });
     }
 
     const candidate = data.candidates?.[0];
@@ -311,10 +343,59 @@ export class OpenAIAgent extends BaseLLMAgent {
     super({ ...options, provider: 'openai' });
     this.apiKeyEnv = options.apiKeyEnv || 'OPENAI_API_KEY';
     this.baseUrl = (options.baseUrl || process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1').replace(/\/$/, '');
+    // 'responses' (default for api.openai.com) returns reasoning summaries; 'chat' uses
+    // Chat Completions, the default for any other base URL (vLLM, Ollama, etc.).
+    this.isLocal = !/api\.openai\.com/.test(this.baseUrl);
+    this.api = options.api || (this.isLocal ? 'chat' : 'responses');
   }
 
   getApiKey() {
-    return process.env[this.apiKeyEnv] || '';
+    // Local OpenAI-compatible servers usually don't check the key.
+    return process.env[this.apiKeyEnv] || (this.isLocal ? 'EMPTY' : '');
+  }
+
+  async callResponses(systemPrompt, messages) {
+    const body = {
+      model: this.model,
+      instructions: systemPrompt,
+      input: messages.map((m) => ({ role: m.role, content: m.content })),
+      max_output_tokens: this.maxTokens,
+    };
+    if (this.reasoningEffort) {
+      body.reasoning = { effort: this.reasoningEffort, summary: 'auto' };
+    } else if (Number.isFinite(this.temperature)) {
+      body.temperature = this.temperature;
+    }
+    const resp = await fetch(`${this.baseUrl}/responses`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${this.getApiKey()}` },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      const msg = data?.error?.message || `HTTP ${resp.status}`;
+      throw Object.assign(new Error(`OpenAI API error: ${msg}`), { status: resp.status });
+    }
+    const textParts = [], thoughtParts = [];
+    for (const item of data.output || []) {
+      if (item.type === 'message') {
+        for (const c of item.content || []) if (c.type === 'output_text' && c.text) textParts.push(c.text);
+      } else if (item.type === 'reasoning') {
+        for (const sm of item.summary || []) if (sm.text) thoughtParts.push(sm.text);
+      }
+    }
+    const reasoningTokens = data.usage?.output_tokens_details?.reasoning_tokens || 0;
+    return {
+      text: (data.output_text || textParts.join('\n')).trim(),
+      thoughtSummary: thoughtParts.join('\n\n').trim(),
+      usage: {
+        inputTokens: data.usage?.input_tokens || 0,
+        // output_tokens includes reasoning tokens; split so totals don't double-count.
+        outputTokens: Math.max(0, (data.usage?.output_tokens || 0) - reasoningTokens),
+        reasoningTokens,
+      },
+    };
   }
 
   validateConfig() {
@@ -326,6 +407,7 @@ export class OpenAIAgent extends BaseLLMAgent {
   }
 
   async callModel(systemPrompt, messages) {
+    if (this.api !== 'chat') return this.callResponses(systemPrompt, messages);
     const apiKey = this.getApiKey();
     const url = `${this.baseUrl}/chat/completions`;
 
@@ -359,16 +441,18 @@ export class OpenAIAgent extends BaseLLMAgent {
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
       const msg = data?.error?.message || `HTTP ${resp.status}`;
-      throw new Error(`OpenAI API error: ${msg}`);
+      throw Object.assign(new Error(`OpenAI API error: ${msg}`), { status: resp.status });
     }
 
-    const text = data.choices?.[0]?.message?.content || '';
+    const msg = data.choices?.[0]?.message || {};
+    const text = msg.content || '';
     return {
       text: String(text).trim(),
-      thoughtSummary: '',
+      thoughtSummary: String(msg.reasoning_content || msg.reasoning || '').trim(),
       usage: {
         inputTokens: data.usage?.prompt_tokens || 0,
-        outputTokens: data.usage?.completion_tokens || 0,
+        // completion_tokens already includes reasoning tokens; split them so totals don't double-count.
+        outputTokens: Math.max(0, (data.usage?.completion_tokens || 0) - (data.usage?.completion_tokens_details?.reasoning_tokens || 0)),
         reasoningTokens: data.usage?.completion_tokens_details?.reasoning_tokens || 0,
       },
     };

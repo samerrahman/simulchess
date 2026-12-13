@@ -31,7 +31,14 @@ export function createAgent(spec, globalOptions = {}) {
     throw new Error('Agent spec must be a non-empty string');
   }
 
-  const parts = spec.split(':');
+  // A baseUrl contains ':' (scheme, port), so pull it out before splitting on ':'.
+  // It ends at the next ':key=' segment or the end of the spec.
+  let baseUrlFromSpec;
+  const urlMatch = spec.match(/:baseUrl=(.+?)(?=:[A-Za-z][A-Za-z0-9]*=|$)/);
+  const specForSplit = urlMatch ? spec.replace(urlMatch[0], '') : spec;
+  if (urlMatch) baseUrlFromSpec = urlMatch[1];
+
+  const parts = specForSplit.split(':');
   const head = parts[0].toLowerCase().trim();
 
   if (head === 'random') {
@@ -81,7 +88,8 @@ export function createAgent(spec, globalOptions = {}) {
       maxRetries: globalOptions.maxRetries,
       timeoutMs: globalOptions.timeoutMs,
       apiKeyEnv: params.keyEnv,
-      baseUrl: params.baseUrl,
+      baseUrl: baseUrlFromSpec || params.baseUrl,
+      api: params.api,
     };
 
     if (head === 'anthropic') return new AnthropicAgent(llmOptions);

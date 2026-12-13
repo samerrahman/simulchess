@@ -3,7 +3,9 @@ import {
   getLegalMoves,
   resolveTurn,
 } from '../src/gameLogic.js';
-import { moveToUci } from './format.js';
+import { moveToUci, buildSystemPrompt } from './format.js';
+import { resolvePromptOptions } from './prompt-modes.js';
+import { calculatorTexts, dangerMapText, repetitionText } from './helpers.js';
 import { createRng, deriveSeed, pickRandom } from './prng.js';
 
 function serializePositionKey(board, castlingRights, enPassantTarget) {
@@ -63,7 +65,13 @@ export async function runMatch({
   seed = 42,
   includeLegalMoves = true,
   onIllegal = 'forfeit',
+  resumeHistory = null,
+  promptOptions = null,
 }) {
+  const popts = { ...resolvePromptOptions('baseline'), ...(promptOptions || {}) };
+  if (!includeLegalMoves) { popts.legalMoves = false; }
+  const systemPrompt = buildSystemPrompt(popts);
+  const notes = { w: '', b: '' };
   const startedAt = Date.now();
   const state = createInitialGameState(variant);
   let board = state.board;
@@ -107,6 +115,46 @@ export async function runMatch({
     [serializePositionKey(board, castlingRights, enPassantTarget), 1],
   ]);
 
+  // Rebuild the exact position (castling, en passant, repetition counts,
+  // no-progress counter) by replaying a previously logged game's moves.
+  if (Array.isArray(resumeHistory)) {
+    const findMove = (legal, uci, isDefend) =>
+      legal.find((m) => moveToUci(m) === uci && Boolean(m.isDefend) === Boolean(isDefend));
+    for (const h of resumeHistory) {
+      const wMove = findMove(getLegalMoves(board, 'w', castlingRights, enPassantTarget, variant), h.whiteUci, h.whiteIsDefend);
+      const bMove = findMove(getLegalMoves(board, 'b', castlingRights, enPassantTarget, variant), h.blackUci, h.blackIsDefend);
+      if (!wMove || !bMove) {
+        throw new Error(`Cannot replay turn ${h.turn}: ${h.whiteUci} / ${h.blackUci} not legal in reconstructed position`);
+      }
+      const tr = resolveTurn(board, wMove, bMove, castlingRights, enPassantTarget);
+      for (const evt of tr.events || []) {
+        if (evt.type === 'collision') eventCounts.collisions += 1;
+        else if (evt.type === 'counter_ambush') eventCounts.counterAmbushes += 1;
+        else if (evt.type === 'pass') eventCounts.swaps += 1;
+        else if (evt.type === 'capture') eventCounts.captures += 1;
+        else if (evt.type === 'defend_hold') eventCounts.defendHolds += 1;
+      }
+      history.push(h);
+      board = tr.newBoard;
+      castlingRights = tr.newCastlingRights;
+      enPassantTarget = tr.newEnPassantTarget;
+      capturedPieces = {
+        w: [...capturedPieces.w, ...(tr.capturedPieces?.w || [])],
+        b: [...capturedPieces.b, ...(tr.capturedPieces?.b || [])],
+      };
+      if (tr.winner) throw new Error(`Logged game already ended at turn ${h.turn}`);
+      const progressed =
+        (tr.capturedPieces?.w?.length || 0) > 0 ||
+        (tr.capturedPieces?.b?.length || 0) > 0 ||
+        wMove.piece?.type === 'p' ||
+        bMove.piece?.type === 'p';
+      turnsWithoutProgress = progressed ? 0 : turnsWithoutProgress + 1;
+      const key = serializePositionKey(board, castlingRights, enPassantTarget);
+      positionCounts.set(key, (positionCounts.get(key) || 0) + 1);
+      turnCount += 1;
+    }
+  }
+
   while (maxTurns <= 0 || turnCount <= maxTurns) {
     const whiteLegal = getLegalMoves(board, 'w', castlingRights, enPassantTarget, variant);
     const blackLegal = getLegalMoves(board, 'b', castlingRights, enPassantTarget, variant);
@@ -138,13 +186,31 @@ export async function runMatch({
       enPassantTarget,
       capturedPieces,
       history,
-      includeLegalMoves,
+      includeLegalMoves: popts.legalMoves,
+      promptOptions: popts,
+      systemPrompt,
     };
 
+    // Symmetric helpers: computed once per turn, shown to each side from its own view.
+    const extras = { w: { memoryNote: notes.w }, b: { memoryNote: notes.b } };
+    if (popts.dangerMap) {
+      extras.w.dangerMap = dangerMapText(board, 'w', whiteLegal, blackLegal);
+      extras.b.dangerMap = dangerMapText(board, 'b', blackLegal, whiteLegal);
+    }
+    if (popts.repetitionCount) {
+      extras.w.repetition = repetitionText(board, castlingRights, enPassantTarget, 'w', whiteLegal, blackLegal, positionCounts, serializePositionKey);
+      extras.b.repetition = repetitionText(board, castlingRights, enPassantTarget, 'b', whiteLegal, blackLegal, positionCounts, serializePositionKey);
+    }
+    if (popts.calculator) {
+      const calc = calculatorTexts(board, castlingRights, enPassantTarget, variant, whiteLegal, blackLegal, popts.calculator);
+      extras.w.calculator = calc.w; extras.b.calculator = calc.b;
+    }
+
     const [wChoice, bChoice] = await Promise.all([
-      selectAgentMove(whiteAgent, { ...commonCtx, color: 'w', legalMoves: whiteLegal }, onIllegal),
-      selectAgentMove(blackAgent, { ...commonCtx, color: 'b', legalMoves: blackLegal }, onIllegal),
+      selectAgentMove(whiteAgent, { ...commonCtx, color: 'w', legalMoves: whiteLegal, extras: extras.w }, onIllegal),
+      selectAgentMove(blackAgent, { ...commonCtx, color: 'b', legalMoves: blackLegal, extras: extras.b }, onIllegal),
     ]);
+    if (popts.memory) { notes.w = wChoice.note || notes.w; notes.b = bChoice.note || notes.b; }
 
     telemetry.w.latenciesMs.push(Number(wChoice.latencyMs || 0));
     telemetry.b.latenciesMs.push(Number(bChoice.latencyMs || 0));
@@ -207,8 +273,12 @@ export async function runMatch({
       blackLatencyMs: Number((bChoice.latencyMs || 0).toFixed(2)),
       whiteReasoning: wChoice.reasoning || '',
       blackReasoning: bChoice.reasoning || '',
-      whiteThought: String(wChoice.thoughtSummary || '').slice(0, 1200),
-      blackThought: String(bChoice.thoughtSummary || '').slice(0, 1200),
+      whiteThought: String(wChoice.thoughtSummary || '').slice(0, 12000),
+      blackThought: String(bChoice.thoughtSummary || '').slice(0, 12000),
+      whiteNote: wChoice.note || '',
+      blackNote: bChoice.note || '',
+      whiteInvalidAttempts: Number(wChoice.invalidAttempts || 0),
+      blackInvalidAttempts: Number(bChoice.invalidAttempts || 0),
       events: turnResult.events || [],
       boardAfter: turnResult.newBoard,
     });
@@ -262,6 +332,7 @@ export async function runMatch({
     seed,
     white: { name: whiteAgent.name, spec: whiteAgent.spec },
     black: { name: blackAgent.name, spec: blackAgent.spec },
+    promptOptions: popts,
     winner, // 'w' | 'b' | 'draw'
     finishReason,
     turnsPlayed: history.length,

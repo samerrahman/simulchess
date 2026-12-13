@@ -1,0 +1,11 @@
+# Keep secrets, local state and large folders out of the bench image.
+.env
+.env.*
+!.env.example
+node_modules
+bench/results
+.venv-wandb
+wandb
+.git
+dist
+deploy/h100/.env

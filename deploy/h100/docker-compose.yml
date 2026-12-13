@@ -1,0 +1,40 @@
+# Two vLLM slots sharing one H100, plus a container that runs the benchmark.
+# Don't edit model settings here; run ./up.sh <model-a> [model-b], which writes .env.
+x-vllm: &vllm
+  image: ${VLLM_IMAGE:-vllm/vllm-openai:qwen4}
+  ipc: host
+  restart: unless-stopped
+  environment:
+    - HF_TOKEN=${HF_TOKEN:-}
+  volumes:
+    - ${HF_CACHE:-${HOME}/.cache/huggingface}:/root/.cache/huggingface
+  deploy:
+    resources:
+      reservations:
+        devices: [{ driver: nvidia, count: all, capabilities: [gpu] }]
+
+services:
+  slot-a:
+    <<: *vllm
+    ports: ["8001:8000"]
+    command: >
+      ${REPO_A} --served-model-name ${NAME_A} --gpu-memory-utilization ${FRAC_A}
+      --host 0.0.0.0 --port 8000 ${ARGS_A}
+
+  slot-b:
+    <<: *vllm
+    profiles: ["two"]
+    ports: ["8002:8000"]
+    command: >
+      ${REPO_B} --served-model-name ${NAME_B} --gpu-memory-utilization ${FRAC_B}
+      --host 0.0.0.0 --port 8000 ${ARGS_B}
+
+  bench:
+    build: { context: ../.., dockerfile: deploy/h100/Dockerfile.bench }
+    network_mode: host
+    profiles: ["bench"]
+    env_file:
+      - path: ../../.env.local
+        required: false
+    volumes:
+      - ../../bench/results:/app/bench/results

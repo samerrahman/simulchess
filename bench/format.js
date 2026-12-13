@@ -1,4 +1,5 @@
 import { FILES, VARIANTS, getEnPassantSquareForColor } from '../src/gameLogic.js';
+import { DEFAULT_PROMPT_OPTIONS, STRATEGY_NOTES } from './prompt-modes.js';
 
 export const PIECE_VALUES = {
   p: 1,
@@ -88,6 +89,35 @@ export const SYSTEM_PROMPT = [
   'For pawn promotions, ALWAYS append the promotion piece letter (q, r, b, or n), e.g., "c5d6q".',
 ].join('\n');
 
+export function replyFormat(opts = DEFAULT_PROMPT_OPTIONS) {
+  const fields = [];
+  if (!opts.moveOnly) fields.push('"reasoning": "brief 1-2 sentence plan"');
+  fields.push('"move": "e2e4"');
+  if (opts.memory) fields.push('"note": "short note to your future self (plans, opponent habits); you will see it next turn"');
+  return `{${fields.join(', ')}}`;
+}
+
+// System prompt for a given set of prompt options. With default options it is
+// identical to SYSTEM_PROMPT, so baseline runs are unchanged.
+export function buildSystemPrompt(opts = DEFAULT_PROMPT_OPTIONS) {
+  const o = { ...DEFAULT_PROMPT_OPTIONS, ...opts };
+  const isDefault = !o.strategyNotes && !o.moveOnly && !o.memory;
+  if (isDefault) return SYSTEM_PROMPT;
+  const lines = SYSTEM_PROMPT.split('\n');
+  const outIdx = lines.indexOf('Output Format:');
+  const head = lines.slice(0, outIdx);
+  if (o.strategyNotes) head.push(STRATEGY_NOTES, '');
+  const tail = [
+    'Output Format:',
+    o.moveOnly
+      ? 'Respond with ONLY a single valid JSON object containing your chosen UCI move:'
+      : 'Respond with ONLY a single valid JSON object containing your short tactical reasoning and chosen UCI move:',
+    replyFormat(o),
+    'For pawn promotions, ALWAYS append the promotion piece letter (q, r, b, or n), e.g., "c5d6q".',
+  ];
+  return [...head, ...tail].join('\n');
+}
+
 export function buildTurnPrompt(ctx) {
   const {
     color,
@@ -100,24 +130,22 @@ export function buildTurnPrompt(ctx) {
     history = [],
     legalMoves = [],
     includeLegalMoves = true,
+    extras = {},
   } = ctx;
+  const o = { ...DEFAULT_PROMPT_OPTIONS, ...(ctx.promptOptions || {}) };
+  if (!includeLegalMoves) o.legalMoves = false;
 
   const sideName = color === 'w' ? 'White (UPPERCASE)' : 'Black (lowercase)';
   const { w, b, material } = formatPieceList(board);
-  const ascii = renderAsciiBoard(board, variant);
 
   const lines = [
     `Variant: ${variant === 'skirmish' ? '6x6 Skirmish' : '8x8 Standard'}`,
     maxTurns > 0 ? `Turn: ${turnCount} / ${maxTurns}` : `Turn: ${turnCount}`,
     `You are playing: ${sideName}`,
-    `Material (non-King): White=${material.w} | Black=${material.b}`,
-    '',
-    'Board:',
-    ascii,
-    '',
-    `White pieces: ${w.join(', ') || 'None'}`,
-    `Black pieces: ${b.join(', ') || 'None'}`,
   ];
+  if (o.pieceList) lines.push(`Material (non-King): White=${material.w} | Black=${material.b}`);
+  if (o.board) lines.push('', 'Board:', renderAsciiBoard(board, variant));
+  if (o.pieceList) lines.push('', `White pieces: ${w.join(', ') || 'None'}`, `Black pieces: ${b.join(', ') || 'None'}`);
 
   if (castlingRights && variant !== 'skirmish') {
     const wRights = `${castlingRights.w?.k ? 'K' : ''}${castlingRights.w?.q ? 'Q' : ''}` || '-';
@@ -129,9 +157,10 @@ export function buildTurnPrompt(ctx) {
     lines.push(`En passant target square: ${epSq}`);
   }
 
-  if (history && history.length > 0) {
-    const recent = history.slice(-10);
-    lines.push('', `Recent Turns (last ${recent.length}):`);
+  const histN = o.history === 'all' ? Infinity : Number(o.history) || 0;
+  if (histN > 0 && history && history.length > 0) {
+    const recent = histN === Infinity ? history : history.slice(-histN);
+    lines.push('', histN === Infinity ? `Game history (all ${recent.length} turns):` : `Recent Turns (last ${recent.length}):`);
     for (const entry of recent) {
       const eventStr = entry.events && entry.events.length > 0
         ? ` | Events: ${entry.events.map((e) => e.message).join('; ')}`
@@ -140,7 +169,14 @@ export function buildTurnPrompt(ctx) {
     }
   }
 
-  if (includeLegalMoves) {
+  if (o.memory) {
+    lines.push('', `Your note from last turn: ${extras.memoryNote ? extras.memoryNote : '(none yet)'}`);
+  }
+  if (o.repetitionCount && extras.repetition) lines.push('', extras.repetition);
+  if (o.dangerMap && extras.dangerMap) lines.push('', extras.dangerMap);
+  if (o.calculator && extras.calculator) lines.push('', extras.calculator);
+
+  if (o.legalMoves) {
     const formattedMoves = legalMoves.map((m) => {
       const uci = moveToUci(m);
       return m.isDefend ? `${uci}[defend]` : uci;
@@ -152,9 +188,11 @@ export function buildTurnPrompt(ctx) {
       '',
       'Pick one move from the legal moves list above (use the plain UCI string like "e2e4" without "[defend]").',
     );
+  } else {
+    lines.push('', 'Choose a legal move for this position. Write it in UCI (e.g. "e2e4"); a [defend] move is written as a normal move onto your own piece\'s square.');
   }
 
-  lines.push('Return ONLY JSON: {"reasoning": "...", "move": "<uci>"}');
+  lines.push(`Return ONLY JSON: ${replyFormat(o).replace(/"brief 1-2 sentence plan"|"short note[^"]*"/g, '"..."').replace('"e2e4"', '"<uci>"')}`);
   return lines.join('\n');
 }
 
@@ -216,7 +254,7 @@ function matchCandidateMove(rawToken, legalMoves) {
     if (promoMatches.length > 0) {
       return {
         move: null,
-        error: `Move "${uciNormalized}" requires a promotion suffix (${promoMatches.map((m) => moveToUci(m)).join(', ')})`,
+        error: `Move "${uciNormalized}" requires a promotion suffix: append q, r, b or n (e.g. "${uciNormalized}q")`,
       };
     }
   }
@@ -253,13 +291,14 @@ export function parseMoveResponse(rawText, legalMoves) {
 
   if (parsedObj) {
     const reasoning = typeof parsedObj.reasoning === 'string' ? parsedObj.reasoning.trim() : '';
+    const note = typeof parsedObj.note === 'string' ? parsedObj.note.trim().slice(0, 1500) : '';
     const moveVal = parsedObj.move ?? parsedObj.uci ?? parsedObj.action;
     if (typeof moveVal === 'string') {
       const matched = matchCandidateMove(moveVal, legalMoves);
       if (matched.move) {
-        return { ok: true, move: matched.move, reasoning, parsedToken: matched.token };
+        return { ok: true, move: matched.move, reasoning, note, parsedToken: matched.token };
       }
-      return { ok: false, error: matched.error, reasoning };
+      return { ok: false, error: matched.error, reasoning, note };
     }
     return { ok: false, error: 'JSON object did not contain a string "move" field', reasoning };
   }

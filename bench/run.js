@@ -4,6 +4,7 @@ import path from 'node:path';
 import { loadEnv } from './env.js';
 import { uploadToWandb } from './wandb.js';
 import { createAgent, listAvailableAgents } from './agents/index.js';
+import { MODES, parsePromptFlags, resolvePromptOptions, describePromptOptions } from './prompt-modes.js';
 import { runMatch } from './engine.js';
 import {
   computeBenchmarkSummary,
@@ -42,6 +43,18 @@ Options:
   --wandb-name <name>       W&B run display name
   --wandb-tags <csv>        Comma-separated W&B tags
   --wandb-group <name>      W&B run group
+  --mode <name>             Prompt condition for BOTH agents: ${Object.keys(MODES).join(' | ')}
+  --legal-moves on|off      Show the legal move list (off = model must find legal moves itself)
+  --history <n|all|0>       How many recent turns to show (default 10)
+  --repetition-count        Show how often the position has occurred and which moves could repeat it
+  --strategy-notes          Add a short general strategy primer to the system prompt
+  --danger-map              Show which pieces can reach each piece this turn
+  --calculator [1|2]        Show engine-estimated best moves looking 1 or 2 turns ahead (default 2)
+  --memory                  Let each model write a note to itself, shown next turn
+  --move-only               Ask for the move only, no written reasoning
+  --no-board / --no-piece-list   Drop the ASCII board or the piece list
+  --retry-until-legal       On an illegal move, say so (without listing moves) and ask again
+  --max-illegal-retries <n> Safety cap for retry-until-legal (default 25)
   --verbose                 Print turn-by-turn summaries per game
   --help, -h                Show this help
 
@@ -60,7 +73,9 @@ Examples:
 `);
 }
 
-function parseArgs(argv) {
+function parseArgs(rawArgv) {
+  const pf = parsePromptFlags(rawArgv);
+  const argv = rawArgv.filter((_, i) => !pf.consumed.has(i));
   const opts = {
     agentA: 'tactical:temp=0.45',
     agentB: 'random',
@@ -192,6 +207,9 @@ function parseArgs(argv) {
     }
   }
 
+  opts.mode = pf.mode;
+  opts.promptOptions = { ...resolvePromptOptions(pf.mode, pf.overrides), mode: pf.mode };
+  if (!opts.includeLegalMoves) { opts.promptOptions.legalMoves = false; }
   return opts;
 }
 
@@ -261,6 +279,7 @@ async function main() {
 
   console.log(`Starting SimulChess benchmark: ${agentA.name} vs ${agentB.name}`);
   console.log(`Variant=${opts.variant} | Games=${opts.games} | Concurrency=${opts.concurrency} | Seed=${opts.seed} | Output=${outDir}`);
+  console.log(`Mode=${opts.mode} (${describePromptOptions(opts.promptOptions)})`);
 
   const results = new Array(opts.games);
   let reusedCount = 0;
@@ -334,6 +353,7 @@ async function main() {
         seed: opts.seed,
         includeLegalMoves: opts.includeLegalMoves,
         onIllegal: opts.onIllegal,
+        promptOptions: opts.promptOptions,
       });
 
       results[idx] = gameRecord;
@@ -377,6 +397,8 @@ async function main() {
     seed: opts.seed,
     swapColors: opts.swapColors,
     onIllegal: opts.onIllegal,
+    mode: opts.mode,
+    promptOptions: opts.promptOptions,
   };
 
   const summary = computeBenchmarkSummary(configSummary, results);
@@ -393,7 +415,7 @@ async function main() {
       project: opts.wandbProject,
       entity: opts.wandbEntity,
       runName: opts.wandbName,
-      tags: opts.wandbTags,
+      tags: [opts.wandbTags, `mode:${opts.mode}`].filter(Boolean).join(','),
       group: opts.wandbGroup,
     });
 

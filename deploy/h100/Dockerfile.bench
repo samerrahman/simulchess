@@ -1,0 +1,9 @@
+# Benchmark runner: Node for the harness, Python venv for optional W&B uploads.
+FROM node:22-bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-venv curl && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --ignore-scripts
+COPY . .
+RUN python3 -m venv .venv-wandb && .venv-wandb/bin/pip install --no-cache-dir wandb
+ENTRYPOINT ["node"]
