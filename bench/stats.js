@@ -1,4 +1,5 @@
 import { calculateGlicko2Match, GLICKO_DEFAULTS } from '../src/glicko2.js';
+import { emptyDrawStats, accumulateDrawStats, finalizeDrawStats, formatDrawLine, DRAW_TABLE_HEADER, DEFAULT_LEAD_THRESHOLD } from './draws.js';
 
 function percentile(sorted, p) {
   if (!sorted || sorted.length === 0) return 0;
@@ -106,6 +107,8 @@ export function computeBenchmarkSummary(config, games) {
   let cumTokensA = 0;
   let cumTokensB = 0;
 
+  const drawA = emptyDrawStats();
+  const drawB = emptyDrawStats();
   let glickoA = { rating: GLICKO_DEFAULTS.RATING, rd: GLICKO_DEFAULTS.RD, vol: GLICKO_DEFAULTS.VOLATILITY };
   let glickoB = { rating: GLICKO_DEFAULTS.RATING, rd: GLICKO_DEFAULTS.RD, vol: GLICKO_DEFAULTS.VOLATILITY };
 
@@ -116,6 +119,7 @@ export function computeBenchmarkSummary(config, games) {
 
     finishReasons[game.finishReason] = (finishReasons[game.finishReason] || 0) + 1;
     turnsList.push(game.turnsPlayed);
+    accumulateDrawStats(game, aIsWhite ? drawA : drawB, aIsWhite ? drawB : drawA);
 
     for (const k of Object.keys(eventTotals)) {
       eventTotals[k] += Number(game.eventCounts?.[k] || 0);
@@ -234,6 +238,7 @@ export function computeBenchmarkSummary(config, games) {
       a: {
         ...recordA,
         glicko2: glickoA,
+        drawStats: finalizeDrawStats(drawA, totalGames),
         telemetry: {
           ...telemetryByAgent.a,
           latency: summarizeLatencies(telemetryByAgent.a.latenciesMs),
@@ -242,6 +247,7 @@ export function computeBenchmarkSummary(config, games) {
       b: {
         ...recordB,
         glicko2: glickoB,
+        drawStats: finalizeDrawStats(drawB, totalGames),
         telemetry: {
           ...telemetryByAgent.b,
           latency: summarizeLatencies(telemetryByAgent.b.latenciesMs),
@@ -285,6 +291,19 @@ export function formatConsoleSummary(summary) {
   return lines.join('\n');
 }
 
+function drawSection(rows) {
+  if (!rows.every(([, d]) => d)) return [];
+  return [
+    '## Unforced Draws',
+    '',
+    `Draws by repetition, the 50-move rule, the turn cap, or mutual king capture while ahead by at least ${DEFAULT_LEAD_THRESHOLD} pawns of material. Reprieves are draws the agent got while behind.`,
+    '',
+    ...DRAW_TABLE_HEADER,
+    ...rows.map(([name, d]) => formatDrawLine(name, d)),
+    '',
+  ];
+}
+
 export function formatMarkdownReport(summary) {
   const { config, totalGames, scoreA, agents, turns, finishReasons, eventTotals } = summary;
   const a = agents.a;
@@ -312,6 +331,7 @@ export function formatMarkdownReport(summary) {
     `| ${config.nameA} | ${a.telemetry.moves} | ${a.telemetry.latency.avgMs} ms | ${a.telemetry.latency.p95Ms} ms | ${a.telemetry.invalidAttempts} | ${a.telemetry.forfeits} | ${a.telemetry.fallbacks} | ${a.telemetry.inputTokens} | ${a.telemetry.outputTokens} | ${a.telemetry.reasoningTokens} |`,
     `| ${config.nameB} | ${b.telemetry.moves} | ${b.telemetry.latency.avgMs} ms | ${b.telemetry.latency.p95Ms} ms | ${b.telemetry.invalidAttempts} | ${b.telemetry.forfeits} | ${b.telemetry.fallbacks} | ${b.telemetry.inputTokens} | ${b.telemetry.outputTokens} | ${b.telemetry.reasoningTokens} |`,
     '',
+    ...drawSection([[config.nameA, a.drawStats], [config.nameB, b.drawStats]]),
     '## Game & Combat Summary',
     '',
     `- **Turns per game**: avg ${turns.avg} (min ${turns.min}, max ${turns.max})`,
@@ -467,6 +487,11 @@ export function computeTournamentSummary(config, games) {
   let cumCollisions = 0;
   let cumCounterAmbushes = 0;
   let cumSwaps = 0;
+  const drawByName = new Map();
+  const drawOf = (name) => {
+    if (!drawByName.has(name)) drawByName.set(name, emptyDrawStats());
+    return drawByName.get(name);
+  };
 
   for (const game of orderedGames) {
     ensureAgent(game.white);
@@ -478,6 +503,7 @@ export function computeTournamentSummary(config, games) {
 
     finishReasons[game.finishReason] = (finishReasons[game.finishReason] || 0) + 1;
     turnsList.push(game.turnsPlayed);
+    accumulateDrawStats(game, drawOf(wName), drawOf(bName));
     for (const k of Object.keys(eventTotals)) {
       eventTotals[k] += Number(game.eventCounts?.[k] || 0);
     }
@@ -602,6 +628,7 @@ export function computeTournamentSummary(config, games) {
         ci95LowPct: Number((ci.low * 100).toFixed(1)),
         ci95HighPct: Number((ci.high * 100).toFixed(1)),
         glicko2: glickoByName.get(stat.name),
+        drawStats: finalizeDrawStats(drawByName.get(stat.name) || emptyDrawStats(), stat.gamesPlayed),
         telemetry: {
           ...stat.telemetry,
           latency: summarizeLatencies(stat.telemetry.latenciesMs),
@@ -720,8 +747,9 @@ export function formatTournamentMarkdownReport(summary) {
     lines.push(`| ${rowName} | ${rowCells.join(' | ')} |`);
   }
 
+  lines.push('', ...drawSection(standings.map((s) => [s.name, s.drawStats])));
+
   lines.push(
-    '',
     '## Agent Telemetry & Token Usage',
     '',
     '| Agent | Moves | Avg Latency | p95 Latency | Invalid | Forfeits | Fallbacks | Input Tokens | Output Tokens | Reasoning Tokens | Total Tokens |',

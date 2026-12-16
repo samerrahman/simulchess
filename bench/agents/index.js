@@ -52,7 +52,7 @@ export function createAgent(spec, globalOptions = {}) {
 
   if (head === 'engine') {
     const params = parseParams(parts.slice(1));
-    return new EngineAgent({ spec, name: globalOptions.name || params.name, depth: params.depth, tau: params.tau, pick: params.pick });
+    return new EngineAgent({ spec, name: globalOptions.name || params.name, depth: params.depth, tau: params.tau, pick: params.pick, draws: params.draws });
   }
 
   if (head === 'capture') {
@@ -113,7 +113,7 @@ export function listAvailableAgents() {
     'random                           Uniform random legal moves (seeded)',
     'capture[:temp=0.5]               Stochastic capture/promotion-biased policy',
     'tactical[:temp=0.45]             Stochastic tactical policy (king safety, defend ambushes, captures)',
-    'engine[:depth=2][:tau=1][:pick=sample|best]   Grader-based engine: equilibrium play 1 or 2 turns deep',
+    'engine[:depth=2][:tau=1][:pick=sample|best][:draws=zero|lead]   Grader-based engine: equilibrium play 1 or 2 turns deep; draws=lead scores draws as losing your lead',
     'anthropic:<model>[:options]      Anthropic Messages API (uses ANTHROPIC_API_KEY)',
     'gemini:<model>[:options]         Google Gemini REST API (uses GEMINI_API_KEY / GOOGLE_API_KEY)',
     'openai:<model>[:options]         OpenAI-compatible Chat Completions API (uses OPENAI_API_KEY)',

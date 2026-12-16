@@ -33,6 +33,9 @@ Options:
   --no-legal-moves          Omit legal moves list from LLM prompt
   --timeout-ms <n>          Per-API-call timeout in ms (default: 90000)
   --resume-from <file>      Reuse non-error games from an existing games.jsonl
+  --shard <k/n>             Play only scheduled games with index % n == k (0-based), so
+                            n processes can split a CPU-bound tournament. Merge the shards'
+                            games.jsonl files and rerun with --resume-from for the full report.
   --out <dir>               Output directory (default: bench/results/tournament-<timestamp>)
   --wandb                   Log tournament metrics, tables, and artifacts to Weights & Biases
   --wandb-project <name>    W&B project (default: WANDB_PROJECT or simulchess-bench)
@@ -61,6 +64,7 @@ function parseArgs(argv) {
     includeLegalMoves: true,
     timeoutMs: 90000,
     resumeFrom: null,
+    shard: null,
     out: null,
     wandb: false,
     wandbProject: null,
@@ -131,6 +135,13 @@ function parseArgs(argv) {
         opts.timeoutMs = Math.max(1000, parseInt(next, 10));
         i++;
         break;
+      case '--shard': {
+        const m = /^(\d+)\/(\d+)$/.exec(next || '');
+        if (!m || Number(m[1]) >= Number(m[2])) throw new Error('--shard expects k/n with 0 <= k < n, e.g. 0/4');
+        opts.shard = { k: Number(m[1]), n: Number(m[2]) };
+        i++;
+        break;
+      }
       case '--resume-from':
         opts.resumeFrom = next;
         i++;
@@ -318,6 +329,7 @@ async function main() {
       const idx = nextIdx++;
       if (idx >= totalGames) break;
       if (results[idx]) continue;
+      if (opts.shard && idx % opts.shard.n !== opts.shard.k) continue;
 
       const slot = schedule[idx];
       const whiteAgent = agents[slot.whiteIndex];
@@ -374,6 +386,7 @@ async function main() {
     concurrency: opts.concurrency,
     seed: opts.seed,
     onIllegal: opts.onIllegal,
+    ...(opts.shard ? { shard: `${opts.shard.k}/${opts.shard.n}` } : {}),
   };
 
   const summary = computeTournamentSummary(configSummary, finalGames);

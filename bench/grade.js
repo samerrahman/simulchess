@@ -29,7 +29,7 @@ const CLASSES = [
 ];
 const REGRET_CAP = 10; // per-move cap so one king blunder doesn't swamp averages
 
-function material(board) {
+export function material(board) {
   let s = 0;
   for (const sq in board) {
     const p = board[sq];
@@ -38,10 +38,13 @@ function material(board) {
   return s;
 }
 
-export function payoff(board, tr) {
+// drawLosesLead: score a draw as giving up the current material lead (White's view:
+// -material before the turn) instead of 0. Without it a side that is far ahead treats a
+// mutual king capture as costless.
+export function payoff(board, tr, { drawLosesLead = false } = {}) {
   if (tr.winner === 'w') return KING;
   if (tr.winner === 'b') return -KING;
-  if (tr.winner === 'draw') return 0;
+  if (tr.winner === 'draw') return drawLosesLead ? -material(board) : 0;
   return material(tr.newBoard) - material(board);
 }
 
@@ -97,13 +100,19 @@ function findMove(legal, uci, isDefend) {
   return legal.findIndex((mv) => moveToUci(mv) === uci && Boolean(mv.isDefend) === Boolean(isDefend));
 }
 
-export function immediateMatrix(board, wl, bl, cr, ep) {
-  return wl.map((wm) => bl.map((bm) => payoff(board, resolveTurn(board, wm, bm, cr, ep))));
+// opts.isRepetition(tr): optional; true when the resulting position would be a threefold
+// repetition, which is then scored as a draw (only meaningful with drawLosesLead).
+export function immediateMatrix(board, wl, bl, cr, ep, opts = {}) {
+  return wl.map((wm) => bl.map((bm) => {
+    const tr = resolveTurn(board, wm, bm, cr, ep);
+    if (opts.isRepetition && !tr.winner && opts.isRepetition(tr)) return -material(board);
+    return payoff(board, tr, opts);
+  }));
 }
 
 // Value (White's view) of the position after a turn: the regularized equilibrium
 // value of the next turn's one-turn game. Terminal positions score as-is.
-export function nextTurnValue(tr, variant, tau, cache) {
+export function nextTurnValue(tr, variant, tau, cache, opts = {}) {
   if (tr.winner) return 0; // the immediate payoff already carries the king result
   const b = tr.newBoard, cr = tr.newCastlingRights, ep = tr.newEnPassantTarget;
   const key = JSON.stringify([b, cr, ep]);
@@ -111,7 +120,7 @@ export function nextTurnValue(tr, variant, tau, cache) {
   const wl = getLegalMoves(b, 'w', cr, ep, variant);
   const bl = getLegalMoves(b, 'b', cr, ep, variant);
   let v = 0;
-  if (wl.length && bl.length) v = solveMatrix(immediateMatrix(b, wl, bl, cr, ep), { tau, iters: 6000, tol: 1e-5 }).value;
+  if (wl.length && bl.length) v = solveMatrix(immediateMatrix(b, wl, bl, cr, ep, { drawLosesLead: opts.drawLosesLead }), { tau, iters: 6000, tol: 1e-5 }).value;
   cache.set(key, v);
   return v;
 }

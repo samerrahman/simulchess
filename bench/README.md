@@ -54,6 +54,7 @@ npm run bench:wandb -- --dir bench/results/<timestamp>
 - `random` — Uniform random legal move selector (seeded).
 - `capture[:temp=0.5]` — Capture/promotion-biased softmax policy.
 - `tactical[:temp=0.45]` — Simultaneous-chess tactical heuristic policy (King safety, counter-ambush defenses, captures).
+- `engine[:depth=2][:tau=1][:pick=sample|best][:draws=zero|lead]` — Equilibrium engine: solves each turn as a simultaneous zero-sum game over material (king = 100), 1 or 2 turns deep, and samples from the softmax equilibrium at temperature `tau`. `draws=lead` scores draws (mutual king capture, threefold repetition) as losing the current material lead. Strongest tested setting: `engine:depth=2:tau=0.25:draws=lead`.
 - `anthropic:<model>[:temp=0.2][:thinking=2048][:maxTokens=1024]` — Anthropic `/v1/messages` (`ANTHROPIC_API_KEY`).
 - `gemini:<model>[:temp=0.2][:thinking=2048][:maxTokens=1024]` — Gemini `:generateContent` (`GEMINI_API_KEY` or `GOOGLE_API_KEY`).
 - `openai:<model>[:temp=0.2][:reasoning=medium][:baseUrl=...]` — OpenAI-compatible Chat Completions (`OPENAI_API_KEY`).
@@ -64,3 +65,16 @@ Each run creates a timestamped directory under `bench/results/<timestamp>/` cont
 - `summary.json` — Win/Loss/Draw split (overall & by color), 95% score confidence interval, Elo difference estimate, sequential Glicko-2 ratings, latency stats (avg/p50/p95), invalid-move/forfeit rates, and token usage.
 - `report.md` — Clean Markdown summary report.
 - `games.jsonl` — Full turn-by-turn game logs, events, latencies, and model reasoning.
+
+Reports include an **Unforced Draws** table: draws by repetition, the 50-move rule, the turn cap, or mutual king capture while the agent was at least 5 pawns of material ahead. Run it on any logs with `node bench/draws.js <games.jsonl...> [--threshold 5]`.
+
+## Engine Sweeps (CPU-bound bots)
+
+Engine bots are CPU-bound and Node is single-threaded, so `bench/engine-sweep.sh` splits a round robin across processes with `tournament.js --shard k/n` and merges the shards:
+
+```bash
+SHARDS=11 DEPTHS=2 ANCHOR=0 GAMES_PER_PAIR=120 bench/engine-sweep.sh bench/results/e2-ranking
+ENGINE_OPTS=":draws=lead" SHARDS=11 DEPTHS=2 ANCHOR=0 GAMES_PER_PAIR=120 bench/engine-sweep.sh bench/results/e2-ranking-drawfix
+```
+
+Results from 1,200-game depth-2 round robins (skirmish, seed 11) are in `bench/results/e2-ranking/` and `bench/results/e2-ranking-drawfix/`: `tau=0.25` ranks first under both draw scorings; `draws=lead` raises decisive games from 43% to 63% and cuts unforced draws from 39% to 21% of games.

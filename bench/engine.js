@@ -189,6 +189,8 @@ export async function runMatch({
       includeLegalMoves: popts.legalMoves,
       promptOptions: popts,
       systemPrompt,
+      positionCounts, // read-only: how often each position has occurred (for repetition-aware bots)
+      positionKey: serializePositionKey,
     };
 
     // Symmetric helpers: computed once per turn, shown to each side from its own view.
