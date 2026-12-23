@@ -43,6 +43,7 @@ import {
 } from './gameLogic';
 import { recordMatchOutcome, calculateEloDelta } from './eloService';
 import { sounds } from './soundEffects';
+import { requestBotMove } from './botClient';
 
 const EMOJIS = ['👏', '😮', '💀', '🔥', '🤔', '🤝'];
 
@@ -82,6 +83,12 @@ export default function GameArena(props) {
 
   const isUnrated = Boolean(gameState?.isRated === false);
 
+  // Games against the computer: the human's browser computes and submits the bot's move
+  const isBotGame = Boolean(gameState?.isBot);
+  const botColor = gameState?.botColor || 'b';
+  const botName = gameState?.playerMeta?.[botColor]?.username || 'the computer';
+  const botRequestRef = useRef(null);
+
   const myStatus = !isSpectator && gameState?.submitted ? !!gameState.submitted[myColor] : false;
   const enemyStatus = !isSpectator && gameState?.submitted ? !!gameState.submitted[enemyColor] : false;
 
@@ -89,6 +96,51 @@ export default function GameArena(props) {
   const intendedMove = (myStatus && gameState?.pendingMoves?.[myColor]) 
     ? gameState.pendingMoves[myColor] 
     : (stagedInfo.turn === (gameState?.turnCount || 1) ? stagedInfo.move : null);
+
+  // Bot move: computed from the board alone (never the human's pending move), once per turn
+  useEffect(() => {
+    if (!isBotGame || !roomId || isSpectator || myColor === botColor) return;
+    if (!gameState || gameState.status !== 'playing') {
+      botRequestRef.current = null; // a rematch starts again at turn 1
+      return;
+    }
+    if (gameState.submitted?.[botColor]) return;
+    const turn = gameState.turnCount || 1;
+    const key = `${roomId}:${turn}:${gameState.history?.length || 0}`;
+    if (botRequestRef.current === key) return;
+    botRequestRef.current = key;
+
+    const startedAt = Date.now();
+    requestBotMove({
+      board: gameState.board,
+      castlingRights: gameState.castlingRights || null,
+      enPassantTarget: gameState.enPassantTarget || null,
+      variant: gameState.variant || 'standard',
+      color: botColor,
+      level: gameState.botLevel || 'easy',
+    }).then((move) => {
+      if (!move) return;
+      const clean = JSON.parse(JSON.stringify(move));
+      // Short minimum delay so instant easy-bot moves still feel like a turn
+      const wait = Math.max(0, 600 - (Date.now() - startedAt));
+      setTimeout(() => {
+        runTransaction(ref(db, `games/${roomId}`), (current) => {
+          if (!current || current.status !== 'playing' || (current.turnCount || 1) !== turn || current.submitted?.[botColor]) {
+            return undefined;
+          }
+          current.pendingMoves = { ...(current.pendingMoves || {}), [botColor]: clean };
+          current.submitted = { ...(current.submitted || {}), [botColor]: true };
+          if (current.timer?.enabled) {
+            current.timer.submittedAt = { ...(current.timer.submittedAt || {}), [botColor]: getServerNow() };
+          }
+          return current;
+        });
+      }, wait);
+    }).catch((err) => {
+      console.error('Bot move failed', err);
+      botRequestRef.current = null;
+    });
+  }, [gameState, isBotGame, botColor, roomId, isSpectator, myColor]);
 
   // Anti-spam reaction cooldown timer
   useEffect(() => {
@@ -736,6 +788,7 @@ export default function GameArena(props) {
         b: Boolean(current.rematchOffers?.b),
         [myColor]: true
       };
+      if (current.isBot) offers[current.botColor || 'b'] = true;
 
       // When both players agree, atomically reset board, history, Elo flags, and timers
       if (offers.w && offers.b) {
@@ -987,7 +1040,7 @@ export default function GameArena(props) {
                   </span>
                   {isUnrated && (
                     <span className="summary-unrated-tag">
-                      Casual Match
+                      {isBotGame ? `Practice vs ${botName}` : 'Casual Match'}
                     </span>
                   )}
                 </div>
@@ -1424,10 +1477,10 @@ export default function GameArena(props) {
               isUnrated ? (
                 <div className="modal-elo-box modal-unrated-box">
                   <div className="unrated-badge-row">
-                    <span className="unrated-pill">Casual Match</span>
+                    <span className="unrated-pill">{isBotGame ? `Practice vs ${botName}` : 'Casual Match'}</span>
                   </div>
                   <div className="unrated-note">
-                    Rating unaffected • This was an unrated game.
+                    Rating unaffected • {isBotGame ? 'Games against the computer are never rated.' : 'This was an unrated game.'}
                   </div>
                 </div>
               ) : eloResult ? (

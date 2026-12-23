@@ -47,6 +47,7 @@ import {
   limitToLast
 } from 'firebase/database';
 import { createInitialGameState, VARIANTS } from './gameLogic';
+import { BOT_LEVELS } from './botEngine';
 import { getOrCreateProfile, updateUsername, getTopLeaderboard } from './eloService';
 import { 
   setupUserPresence, 
@@ -678,7 +679,43 @@ export default function App() {
     }
   }, [userId, profile, selectedVariant]);
 
+  // Practice game against the computer (unrated; the human plays White)
+  const handlePlayBot = useCallback(async (variant = 'standard', level = 'easy') => {
+    setSelectedVariant(variant);
+    setLoadingMsg('Starting game vs computer...');
+    setErrorMsg('');
+    try {
+      const bot = BOT_LEVELS[level] || BOT_LEVELS.easy;
+      const newRoomId = 'BOT-' + Math.random().toString(36).substring(2, 8).toUpperCase();
+      const initialGame = createInitialGameState(variant);
+      const myName = profile?.username || `Guest_${userId.slice(-4).toUpperCase()}`;
+      const myElo = profile?.elo || 1200;
+      const botId = `BOT_${level.toUpperCase()}`;
 
+      initialGame.players = { w: userId, b: botId };
+      initialGame.playerMeta = {
+        w: { userId, username: myName, elo: myElo },
+        b: { userId: botId, username: bot.name, isBot: true }
+      };
+      initialGame.status = 'playing';
+      initialGame.variant = variant;
+      initialGame.isBot = true;
+      initialGame.botColor = 'b';
+      initialGame.botLevel = level;
+      initialGame.isRated = false;
+      initialGame.timer = { enabled: false, turnLimit: 60, banks: { w: 150, b: 150 } };
+
+      await set(ref(db, `games/${newRoomId}`), initialGame);
+      setColor('w');
+      setRoomId(newRoomId);
+      window.history.pushState({ inGame: true, roomId: newRoomId }, '', `?room=${newRoomId}`);
+    } catch (err) {
+      console.error(err);
+      setErrorMsg('Failed to start game vs computer: ' + err.message);
+    } finally {
+      setLoadingMsg('');
+    }
+  }, [userId, profile]);
 
   // Quick match trigger from Lichess grid
   const handleQuickPair = useCallback((variant = 'standard', isRated = true) => {
@@ -1247,6 +1284,21 @@ export default function App() {
                           <div className="tile-primary-text">6×6 Casual</div>
                           <div className="tile-sub-text">Fast skirmish</div>
                         </button>
+
+                        {/* Tiles 5-8: practice vs the computer */}
+                        {[['standard', '8×8'], ['skirmish', '6×6']].map(([variant, size]) =>
+                          ['easy', 'hard'].map((level) => (
+                            <button
+                              key={`${variant}-${level}`}
+                              type="button"
+                              className="quick-tile"
+                              onClick={() => handlePlayBot(variant, level)}
+                            >
+                              <div className="tile-primary-text">{size} vs {BOT_LEVELS[level].name}</div>
+                              <div className="tile-sub-text">{level === 'easy' ? 'Looks one turn ahead' : 'Looks two turns ahead'}</div>
+                            </button>
+                          ))
+                        )}
 
                       </div>
                     )}
