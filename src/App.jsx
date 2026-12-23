@@ -1295,7 +1295,6 @@ export default function App() {
                               onClick={() => handlePlayBot(variant, level)}
                             >
                               <div className="tile-primary-text">{size} vs {BOT_LEVELS[level].name}</div>
-                              <div className="tile-sub-text">{level === 'easy' ? 'Looks one turn ahead' : 'Looks two turns ahead'}</div>
                             </button>
                           ))
                         )}
